@@ -34,6 +34,9 @@ object PtpConstants {
         const val NIKON_GET_VENDOR_PROP_CODES = 0x90CA
         const val NIKON_START_LIVE_VIEW = 0x9201
         const val NIKON_END_LIVE_VIEW = 0x9202
+        const val NIKON_GET_LIVE_VIEW_IMG = 0x9203
+        const val NIKON_MF_DRIVE = 0x9204
+        const val NIKON_CHANGE_AF_AREA = 0x9205
         const val NIKON_AF_DRIVE_CANCEL = 0x9206
         const val NIKON_INITIATE_CAPTURE_REC_IN_MEDIA = 0x9207
         const val NIKON_START_MOVIE_REC_IN_CARD = 0x920A
@@ -62,6 +65,9 @@ object PtpConstants {
             NIKON_GET_VENDOR_PROP_CODES -> "Nikon_GetVendorPropCodes"
             NIKON_START_LIVE_VIEW -> "Nikon_StartLiveView"
             NIKON_END_LIVE_VIEW -> "Nikon_EndLiveView"
+            NIKON_GET_LIVE_VIEW_IMG -> "Nikon_GetLiveViewImg"
+            NIKON_MF_DRIVE -> "Nikon_MfDrive"
+            NIKON_CHANGE_AF_AREA -> "Nikon_ChangeAfArea"
             NIKON_AF_DRIVE_CANCEL -> "Nikon_AfDriveCancel"
             NIKON_INITIATE_CAPTURE_REC_IN_MEDIA -> "Nikon_InitiateCaptureRecInMedia"
             NIKON_START_MOVIE_REC_IN_CARD -> "Nikon_StartMovieRecInCard"
@@ -184,6 +190,13 @@ object PtpConstants {
             NIKON_RECORDING_MEDIA -> "Nikon_RecordingMedia"
             else -> "Prop_${formatHex16(code)}"
         }
+    }
+
+    object ObjectFormat {
+        const val UNDEFINED = 0x3000
+        const val EXIF_JPEG = 0x3801
+        const val TIFF_EP = 0x3808
+        const val DNG = 0x3811
     }
 
     object DataType {

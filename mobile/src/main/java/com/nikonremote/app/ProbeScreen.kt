@@ -24,6 +24,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Usb
+import androidx.compose.material.icons.filled.Watch
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -53,6 +54,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.nikonremote.app.host.formatElapsedSeconds
 import com.nikonremote.ptp.PtpConstants
 import com.nikonremote.shared.model.CameraConnectionState
 import com.nikonremote.shared.model.CameraPropertyId
@@ -73,6 +75,8 @@ fun ProbeScreen(
     onToggleAutoThumb: (Boolean) -> Unit,
     onStartBulb: () -> Unit,
     onStopBulb: () -> Unit,
+    onStopInterval: () -> Unit,
+    onSyncWatch: () -> Unit,
     onSetAppMode: (Int) -> Unit,
     onSetLiveView: (Boolean) -> Unit,
     onStartMovie: () -> Unit,
@@ -204,6 +208,96 @@ fun ProbeScreen(
                                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
                                     ) {
                                         Text(if (dev.hasPermission) "连接" else "授权")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 1.5 Pixel Watch & Hosted Tasks Card
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFF181C22)),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                val watchOnline = state.connectedWatches.isNotEmpty()
+                                Icon(
+                                    imageVector = Icons.Default.Watch,
+                                    contentDescription = null,
+                                    tint = if (watchOnline) Color(0xFF38BDF8) else Color(0xFF64748B),
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Column {
+                                    Text(
+                                        text = "Pixel Watch 手表遥控与托管任务",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Text(
+                                        text = if (watchOnline) {
+                                            "在线节点: ${state.connectedWatches.joinToString { it.displayName }}"
+                                        } else {
+                                            "未检测到已连接的手表节点（请确认同签名且已蓝牙配对）"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color(0xFF94A3B8),
+                                    )
+                                }
+                            }
+                            FilledTonalButton(
+                                onClick = onSyncWatch,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                            ) {
+                                Text("同步手表")
+                            }
+                        }
+
+                        if (state.bulbActive || state.intervalActive || state.movieRecording) {
+                            HorizontalDivider(color = Color(0xFF2B313B))
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                if (state.bulbActive) {
+                                    val targetLabel = state.bulbTargetSeconds?.let { " / ${formatElapsedSeconds(it)}" } ?: ""
+                                    Button(
+                                        onClick = onStopBulb,
+                                        enabled = !state.bulbUsesNativeShutter,
+                                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626)),
+                                    ) {
+                                        Text(
+                                            if (state.bulbUsesNativeShutter) {
+                                                "原生定时 ${formatElapsedSeconds(state.bulbElapsedSec)}$targetLabel"
+                                            } else {
+                                                "停止 B 门 (${formatElapsedSeconds(state.bulbElapsedSec)}$targetLabel)"
+                                            },
+                                        )
+                                    }
+                                }
+                                if (state.intervalActive) {
+                                    val totalStr = if (state.intervalTotalShots > 0) "${state.intervalTotalShots}" else "∞"
+                                    Button(
+                                        onClick = onStopInterval,
+                                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626)),
+                                    ) {
+                                        Text("停止间隔摄影 (${state.intervalCompletedShots}/$totalStr)")
+                                    }
+                                }
+                                if (state.movieRecording) {
+                                    Button(
+                                        onClick = onStopMovie,
+                                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626)),
+                                    ) {
+                                        Text("停止录像")
                                     }
                                 }
                             }

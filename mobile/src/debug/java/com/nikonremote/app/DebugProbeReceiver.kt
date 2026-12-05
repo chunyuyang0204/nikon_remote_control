@@ -11,6 +11,10 @@ import android.util.Log
 import com.nikonremote.astro.AstroStackerSession
 import com.nikonremote.astro.DemosaicMode
 import com.nikonremote.astro.StackConfig
+import com.nikonremote.focus.FocusStackConfig
+import com.nikonremote.focus.FocusStackerSession
+import com.nikonremote.focus.FocusViewMode
+import com.nikonremote.ptp.FocusDriveDirection
 import com.nikonremote.ptp.NikonFormatters
 import com.nikonremote.ptp.NikonZDriver
 import com.nikonremote.ptp.PtpConstants
@@ -27,6 +31,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
+import java.util.Locale
+import kotlin.math.max
 
 class DebugProbeReceiver : BroadcastReceiver() {
 
@@ -34,6 +40,12 @@ class DebugProbeReceiver : BroadcastReceiver() {
         if (intent.action != ACTION) return
         val cmd = intent.getStringExtra("cmd") ?: "dump"
         val forceCapture = intent.getBooleanExtra("capture", false)
+        val focusFrames = intent.getIntExtra("frames", 7).coerceIn(2, 30)
+        val focusStep = intent.getIntExtra("step", 450).coerceIn(1, 32767)
+        val focusNearPre = intent.getIntExtra("near_pre", 800).coerceIn(0, 32767)
+        val focusDoAf = intent.getBooleanExtra("do_af", true)
+        val focusAlign = intent.getBooleanExtra("align", true)
+        val focusRefine = intent.getBooleanExtra("refine", false)
         val pending = goAsync()
         val appContext = context.applicationContext
 
@@ -83,6 +95,17 @@ class DebugProbeReceiver : BroadcastReceiver() {
                             "bulb" -> runBulb(driver, ::log)
                             "movie_probe" -> runMovieProbe(driver, snap.allPropCodes, ::log)
                             "astro_probe" -> runAstroProbe(appContext, driver, forceCapture, ::log) { writeOut(appContext, cmd, outLines) }
+                            "focus_probe" -> runFocusProbe(
+                                context = appContext,
+                                driver = driver,
+                                frames = focusFrames,
+                                step = focusStep,
+                                nearPre = focusNearPre,
+                                doAf = focusDoAf,
+                                align = focusAlign,
+                                refine = focusRefine,
+                                log = ::log,
+                            ) { writeOut(appContext, cmd, outLines) }
                             else -> log("ERROR: Unknown cmd '$cmd'")
                         }
                         log("=== DONE cmd=$cmd ===")
@@ -539,6 +562,267 @@ class DebugProbeReceiver : BroadcastReceiver() {
         )
         fitsFile.delete()
         tiffFile?.delete()
+    }
+
+    private suspend fun runFocusProbe(
+        context: Context,
+        driver: NikonZDriver,
+        frames: Int,
+        step: Int,
+        nearPre: Int,
+        doAf: Boolean,
+        align: Boolean,
+        refine: Boolean,
+        log: (String) -> Unit,
+        flush: () -> Unit,
+    ) {
+        val baseDir = context.getExternalFilesDir(null) ?: context.filesDir
+        val probeDir = File(baseDir, "focus_probe")
+        if (probeDir.exists()) {
+            probeDir.deleteRecursively()
+        }
+        probeDir.mkdirs()
+
+        val state = driver.readCoreExposureState()
+        val ops = driver.snapshot?.deviceInfo?.operationsSupported
+        val hasLv = ops?.contains(PtpConstants.OpCode.NIKON_GET_LIVE_VIEW_IMG) == true
+        val hasMf = ops?.contains(PtpConstants.OpCode.NIKON_MF_DRIVE) == true
+        log(
+            "FocusProbe init: mode=${state.exposureMode}, battery=${state.batteryPercent}%, " +
+                "f=${state.properties[CameraPropertyId.F_NUMBER]?.currentLabel}, " +
+                "shutter=${state.properties[CameraPropertyId.SHUTTER_SPEED]?.currentLabel}, " +
+                "iso=${state.properties[CameraPropertyId.ISO]?.currentLabel}, " +
+                "supports0x9203=$hasLv, supports0x9204=$hasMf, " +
+                "params(frames=$frames, step=$step, nearPre=$nearPre, doAf=$doAf, align=$align, refine=$refine)",
+        )
+        flush()
+
+        val downloadedFiles = mutableListOf<Pair<File, Boolean>>() // (file, isRaw)
+        try {
+            val lvStart = driver.startLiveView()
+            log("StartLiveView(0x9201) -> ${PtpConstants.ResponseCode.nameOf(lvStart.code)} (${PtpConstants.formatHex16(lvStart.code)})")
+            delay(250L)
+
+            val lvFrame = driver.getLiveViewImage()
+            if (lvFrame != null) {
+                val lvFile = File(probeDir, "liveview.jpg")
+                lvFile.writeBytes(lvFrame.jpegBytes)
+                val lvBmp = BitmapFactory.decodeByteArray(lvFrame.jpegBytes, 0, lvFrame.jpegBytes.size)
+                log("GetLiveViewImg(0x9203) -> header=${lvFrame.headerSize}B, jpeg=${lvFrame.jpegBytes.size}B, dims=${lvBmp?.width}x${lvBmp?.height}")
+                lvBmp?.recycle()
+            } else {
+                log("GetLiveViewImg(0x9203) -> null")
+            }
+            flush()
+
+            if (doAf) {
+                val afResp = driver.afDrive()
+                log("AfDrive(0x90C1) -> ${PtpConstants.ResponseCode.nameOf(afResp.code)} (${PtpConstants.formatHex16(afResp.code)})")
+                flush()
+            }
+
+            if (nearPre > 0) {
+                val tPre = System.currentTimeMillis()
+                val preResp = driver.mfDriveWithAutoLiveView(FocusDriveDirection.INFINITY_TO_CLOSEST, nearPre)
+                log(
+                    "PreMove(INFINITY_TO_CLOSEST, $nearPre) -> ${PtpConstants.ResponseCode.nameOf(preResp.code)} " +
+                        "(${PtpConstants.formatHex16(preResp.code)}) in ${System.currentTimeMillis() - tPre}ms",
+                )
+                flush()
+            }
+
+            FocusStackerSession(FocusStackConfig(alignEnabled = align, pyramidLevels = 5)).use { session ->
+                for (i in 0 until frames) {
+                    delay(250L)
+                    val handlesBefore = driver.getObjectHandles()
+                    val tCap = System.currentTimeMillis()
+                    val cap = driver.captureToCardCollectingHandles(withAf = false)
+                    val capMs = System.currentTimeMillis() - tCap
+                    val objDesc = cap.objects.joinToString { obj ->
+                        "${obj.filename}[fmt=${PtpConstants.formatHex16(obj.info?.objectFormat ?: 0)},size=${obj.info?.compressedSize ?: 0},isJpg=${obj.isJpeg},isRaw=${obj.isRaw}]"
+                    }
+                    log("Shot ${i + 1}/$frames: code=${PtpConstants.ResponseCode.nameOf(cap.response.code)} in ${capMs}ms, objs=[$objDesc]")
+                    if (!cap.response.isOk) {
+                        flush()
+                        break
+                    }
+
+                    val jpegObj = cap.objects.firstOrNull { it.isJpeg }
+                    val rawObj = cap.objects.firstOrNull { it.isRaw }
+                    var chosen = jpegObj ?: rawObj ?: cap.objects.firstOrNull()
+                    if (chosen == null) {
+                        val handlesAfter = driver.getObjectHandles()
+                        val newHandle = handlesAfter.lastOrNull { !handlesBefore.contains(it) }
+                        if (newHandle != null) {
+                            chosen = com.nikonremote.ptp.CapturedObject(newHandle, driver.getObjectInfo(newHandle))
+                            log("Fallback handle=${PtpConstants.formatHex32(newHandle)} (${chosen.filename})")
+                        }
+                    }
+
+                    if (chosen != null) {
+                        val ext = if (chosen.isRaw) "NEF" else "JPG"
+                        val srcName = chosen.filename.ifBlank { "src_%02d.$ext".format(Locale.US, i + 1) }
+                        val srcFile = File(probeDir, "src_%02d_%s".format(Locale.US, i + 1, srcName))
+                        val dl = driver.downloadObjectToFile(chosen.handle, srcFile, timeoutMs = 45_000)
+                        val mb = dl.bytesWritten / (1024.0 * 1024.0)
+                        val mbps = mb / (dl.elapsedMs.coerceAtLeast(1L) / 1000.0)
+                        log(
+                            "Download ${srcFile.name} -> ${PtpConstants.ResponseCode.nameOf(dl.response.code)}, " +
+                                "${"%.2f".format(mb)}MB in ${dl.elapsedMs}ms (${"%.1f".format(mbps)}MB/s)",
+                        )
+
+                        if (dl.response.isOk && srcFile.exists() && srcFile.length() > 0L) {
+                            downloadedFiles.add(srcFile to chosen.isRaw)
+                            val bmp = if (!chosen.isRaw) {
+                                decodeSampledArgb(srcFile, 1600)
+                            } else {
+                                val thumbBytes = FocusStackerSession.extractRawPreviewJpeg(srcFile.absolutePath)
+                                if (thumbBytes != null && thumbBytes.isNotEmpty()) {
+                                    decodeSampledArgbBytes(thumbBytes, 1600)
+                                } else {
+                                    null
+                                }
+                            }
+
+                            if (bmp != null) {
+                                val frameJpg = File(probeDir, "frame_%02d.jpg".format(Locale.US, i + 1))
+                                frameJpg.outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 88, it) }
+                                val res = try {
+                                    session.addBitmap(bmp, srcName)
+                                } finally {
+                                    bmp.recycle()
+                                }
+                                log(
+                                    "Fuse #${i + 1}: accepted=${res.accepted}, ${res.width}x${res.height}, " +
+                                        "scale=${"%.4f".format(res.scale)}, tx=${"%.2f".format(res.tx)}, ty=${"%.2f".format(res.ty)}, " +
+                                        "ncc=${"%.3f".format(res.ncc)}, sharp=${"%.4f".format(res.meanSharpness)}, " +
+                                        "won=${"%.1f".format(res.wonPixelRatio * 100f)}%, ${res.elapsedMs}ms, msg='${res.message}'",
+                                )
+                            } else if (chosen.isRaw) {
+                                val res = session.addRawFile(srcFile.absolutePath, maxEdge = 1600)
+                                log(
+                                    "FuseRAW #${i + 1}: accepted=${res.accepted}, ${res.width}x${res.height}, " +
+                                        "scale=${"%.4f".format(res.scale)}, tx=${"%.2f".format(res.tx)}, ty=${"%.2f".format(res.ty)}, " +
+                                        "won=${"%.1f".format(res.wonPixelRatio * 100f)}%, ${res.elapsedMs}ms, msg='${res.message}'",
+                                )
+                            } else {
+                                log("ERROR: Failed to decode ${srcFile.name}")
+                            }
+                        }
+                    } else {
+                        log("WARN: No object handle found for shot ${i + 1}")
+                    }
+                    flush()
+
+                    if (i < frames - 1) {
+                        val tMv = System.currentTimeMillis()
+                        val mvResp = driver.mfDriveWithAutoLiveView(FocusDriveDirection.CLOSEST_TO_INFINITY, step)
+                        log(
+                            "Step ${i + 1}->${i + 2} (CLOSEST_TO_INFINITY, $step) -> " +
+                                "${PtpConstants.ResponseCode.nameOf(mvResp.code)} (${PtpConstants.formatHex16(mvResp.code)}) " +
+                                "in ${System.currentTimeMillis() - tMv}ms",
+                        )
+                        flush()
+                        if (!mvResp.isOk) {
+                            log("Focus drive stopped early at step ${i + 1}")
+                            break
+                        }
+                    }
+                }
+
+                val tRend = System.currentTimeMillis()
+                val fusedBmp = session.renderPreview(maxEdge = 1600, viewMode = FocusViewMode.FUSED)
+                val depthBmp = session.renderPreview(maxEdge = 1200, viewMode = FocusViewMode.DEPTH_MAP)
+                val rendMs = System.currentTimeMillis() - tRend
+                if (fusedBmp != null) {
+                    val outFused = File(probeDir, "fused_preview.jpg")
+                    outFused.outputStream().use { fusedBmp.compress(Bitmap.CompressFormat.JPEG, 92, it) }
+                    log("Saved fused_preview.jpg (${fusedBmp.width}x${fusedBmp.height}) in ${rendMs}ms, nativeHeap=${"%.1f".format(Debug.getNativeHeapAllocatedSize() / (1024.0 * 1024.0))}MB")
+                    fusedBmp.recycle()
+                }
+                if (depthBmp != null) {
+                    val outDepth = File(probeDir, "depth_map.jpg")
+                    outDepth.outputStream().use { depthBmp.compress(Bitmap.CompressFormat.JPEG, 92, it) }
+                    log("Saved depth_map.jpg (${depthBmp.width}x${depthBmp.height})")
+                    depthBmp.recycle()
+                }
+            }
+
+            if (refine && downloadedFiles.size >= 2) {
+                val tRef = System.currentTimeMillis()
+                FocusStackerSession(FocusStackConfig(alignEnabled = align, pyramidLevels = 6)).use { fullSession ->
+                    for ((file, isRaw) in downloadedFiles) {
+                        if (isRaw) {
+                            fullSession.addRawFile(file.absolutePath, maxEdge = 0)
+                        } else {
+                            val opts = BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.ARGB_8888 }
+                            val bmp = BitmapFactory.decodeFile(file.absolutePath, opts)
+                            if (bmp != null) {
+                                try {
+                                    fullSession.addBitmap(bmp, file.name)
+                                } finally {
+                                    bmp.recycle()
+                                }
+                            }
+                        }
+                    }
+                    val tiffFile = File(probeDir, "fused_16bit.tif")
+                    val sum = fullSession.exportTiff16(tiffFile.absolutePath)
+                    val fullBmp = fullSession.renderPreview(maxEdge = 0, viewMode = FocusViewMode.FUSED)
+                    if (fullBmp != null) {
+                        val fullJpg = File(probeDir, "fused_fullres.jpg")
+                        fullJpg.outputStream().use { fullBmp.compress(Bitmap.CompressFormat.JPEG, 95, it) }
+                        fullBmp.recycle()
+                    }
+                    log("RefineFullRes -> ok=${sum.success}, ${sum.width}x${sum.height}, tiff=${tiffFile.length() / (1024 * 1024)}MB in ${System.currentTimeMillis() - tRef}ms")
+                }
+            }
+        } finally {
+            val lvEnd = driver.endLiveView()
+            log("Cleanup EndLiveView(0x9202) -> ${PtpConstants.ResponseCode.nameOf(lvEnd.code)}")
+            flush()
+        }
+    }
+
+    private fun decodeSampledArgb(file: File, maxEdge: Int): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        val longEdge = max(bounds.outWidth, bounds.outHeight)
+        if (longEdge <= 0) return null
+        var sample = 1
+        while (longEdge / (sample * 2) >= maxEdge) sample *= 2
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        val bmp = BitmapFactory.decodeFile(file.absolutePath, opts) ?: return null
+        return scaleDownBitmap(bmp, maxEdge)
+    }
+
+    private fun decodeSampledArgbBytes(bytes: ByteArray, maxEdge: Int): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        val longEdge = max(bounds.outWidth, bounds.outHeight)
+        if (longEdge <= 0) return null
+        var sample = 1
+        while (longEdge / (sample * 2) >= maxEdge) sample *= 2
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return null
+        return scaleDownBitmap(bmp, maxEdge)
+    }
+
+    private fun scaleDownBitmap(bmp: Bitmap, maxEdge: Int): Bitmap {
+        val longEdge = max(bmp.width, bmp.height)
+        if (maxEdge <= 0 || longEdge <= maxEdge) return bmp
+        val ratio = maxEdge.toDouble() / longEdge.toDouble()
+        val w = max(1, (bmp.width * ratio).toInt())
+        val h = max(1, (bmp.height * ratio).toInt())
+        val scaled = Bitmap.createScaledBitmap(bmp, w, h, true)
+        if (scaled !== bmp) bmp.recycle()
+        return scaled
     }
 
     private fun writeOut(context: Context, cmd: String, lines: List<String>) {

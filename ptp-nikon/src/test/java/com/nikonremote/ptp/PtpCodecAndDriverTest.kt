@@ -233,6 +233,129 @@ class PtpCodecAndDriverTest {
         assertTrue(setShutterResp.isOk)
     }
 
+    @Test
+    fun `mfDrive encodes direction and clamped steps, and auto-starts LiveView on 0xA004`() = runTest {
+        val transport = FakePtpTransport()
+        val driver = NikonZDriver(PtpSession(transport))
+
+        // 1. Direct mfDrive(INFINITY_TO_CLOSEST, 50000 -> clamped 32767) + DeviceReady
+        transport.enqueueResponse(PtpConstants.ResponseCode.OK, txId = 0)
+        transport.enqueueResponse(PtpConstants.ResponseCode.DEVICE_BUSY, txId = 1)
+        transport.enqueueResponse(PtpConstants.ResponseCode.OK, txId = 2)
+        val okResp = driver.mfDrive(FocusDriveDirection.INFINITY_TO_CLOSEST, 50_000)
+        assertTrue(okResp.isOk)
+
+        val cmdParams = readCommandParams(transport.sentContainers[0])
+        assertEquals(1L, cmdParams[0])
+        assertEquals(32767L, cmdParams[1])
+
+        // 2. mfDriveWithAutoLiveView recovers from 0xA004 -> StartLiveView -> DeviceReady -> MfDrive -> DeviceReady
+        transport.enqueueResponse(PtpConstants.ResponseCode.NIKON_INVALID_STATUS, txId = 3)
+        transport.enqueueResponse(PtpConstants.ResponseCode.OK, txId = 4) // StartLiveView
+        transport.enqueueResponse(PtpConstants.ResponseCode.OK, txId = 5) // DeviceReady
+        transport.enqueueResponse(PtpConstants.ResponseCode.OK, txId = 6) // MfDrive retry
+        transport.enqueueResponse(PtpConstants.ResponseCode.OK, txId = 7) // DeviceReady
+
+        val autoResp = driver.mfDriveWithAutoLiveView(FocusDriveDirection.CLOSEST_TO_INFINITY, 250)
+        assertTrue(autoResp.isOk)
+        val retryParams = readCommandParams(transport.sentContainers[6])
+        assertEquals(2L, retryParams[0])
+        assertEquals(250L, retryParams[1])
+    }
+
+    @Test
+    fun `getLiveViewImage strips 384-byte binary header with decoy FF D8 00`() = runTest {
+        val transport = FakePtpTransport()
+        val driver = NikonZDriver(PtpSession(transport))
+
+        val header = ByteArray(384) { 0x11 }
+        header[20] = 0xFF.toByte()
+        header[21] = 0xD8.toByte()
+        header[22] = 0x00.toByte()
+        val jpegPayload = byteArrayOf(
+            0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(),
+            0x00, 0x10, 0x4A, 0x46, 0xFF.toByte(), 0xD9.toByte(),
+        )
+        transport.enqueueData(PtpConstants.OpCode.NIKON_GET_LIVE_VIEW_IMG, txId = 0, payload = header + jpegPayload)
+        transport.enqueueResponse(PtpConstants.ResponseCode.OK, txId = 0)
+
+        val frame = driver.getLiveViewImage()!!
+        assertEquals(384, frame.headerSize)
+        assertArrayEquals(jpegPayload, frame.jpegBytes)
+    }
+
+    @Test
+    fun `captureToCardCollectingHandles collects both JPEG and NEF objects`() = runTest {
+        val transport = FakePtpTransport()
+        val driver = NikonZDriver(PtpSession(transport))
+
+        transport.enqueueResponse(PtpConstants.ResponseCode.OK, txId = 0) // InitiateCaptureRecInMedia
+        transport.enqueueResponse(PtpConstants.ResponseCode.OK, txId = 1) // DeviceReady
+
+        val evtWriter = PtpWriter().apply {
+            writeUint16(2)
+            writeUint16(PtpConstants.EventCode.OBJECT_ADDED)
+            writeUint32(0x10000001L)
+            writeUint16(PtpConstants.EventCode.OBJECT_ADDED)
+            writeUint32(0x10000002L)
+        }
+        transport.enqueueData(PtpConstants.OpCode.NIKON_GET_EVENT, txId = 2, payload = evtWriter.toByteArray())
+        transport.enqueueResponse(PtpConstants.ResponseCode.OK, txId = 2)
+
+        fun buildObjInfo(format: Int, name: String): ByteArray = PtpWriter().apply {
+            writeUint32(0x00010001L)
+            writeUint16(format)
+            writeUint16(0)
+            writeUint32(4096L)
+            writeUint16(0x3801)
+            writeUint32(1024L)
+            writeUint32(160L)
+            writeUint32(120L)
+            writeUint32(6016L)
+            writeUint32(4016L)
+            writeUint32(8L)
+            writeUint32(0L)
+            writeUint16(0)
+            writeUint32(0L)
+            writeUint32(1L)
+            writePtpString(name)
+            writePtpString("20261205T001000")
+        }.toByteArray()
+
+        transport.enqueueData(
+            PtpConstants.OpCode.GET_OBJECT_INFO,
+            txId = 3,
+            payload = buildObjInfo(PtpConstants.ObjectFormat.EXIF_JPEG, "DSC_0001.JPG"),
+        )
+        transport.enqueueResponse(PtpConstants.ResponseCode.OK, txId = 3)
+        transport.enqueueData(
+            PtpConstants.OpCode.GET_OBJECT_INFO,
+            txId = 4,
+            payload = buildObjInfo(PtpConstants.ObjectFormat.UNDEFINED, "DSC_0001.NEF"),
+        )
+        transport.enqueueResponse(PtpConstants.ResponseCode.OK, txId = 4)
+
+        val res = driver.captureToCardCollectingHandles(withAf = false)
+        assertTrue(res.response.isOk)
+        assertEquals(2, res.objects.size)
+        assertTrue(res.objects[0].isJpeg)
+        assertFalse(res.objects[0].isRaw)
+        assertEquals("DSC_0001.JPG", res.objects[0].filename)
+        assertTrue(res.objects[1].isRaw)
+        assertFalse(res.objects[1].isJpeg)
+        assertEquals("DSC_0001.NEF", res.objects[1].filename)
+    }
+
+    private fun readCommandParams(container: ByteArray): LongArray {
+        val r = PtpReader(container)
+        r.readUint32() // len
+        r.readUint16() // type
+        r.readUint16() // code
+        r.readUint32() // txId
+        val count = r.remaining() / 4
+        return LongArray(count) { r.readUint32() }
+    }
+
     private fun buildFakeDeviceInfo(model: String, includeVendorPropOpcode: Boolean = true): ByteArray {
         val w = PtpWriter()
         w.writeUint16(100) // standardVersion

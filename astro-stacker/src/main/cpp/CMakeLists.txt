@@ -136,12 +136,39 @@ if(NOT ANDROID)
     target_link_libraries(astro_core PUBLIC Threads::Threads)
 endif()
 
+set(FOCUS_CORE_SOURCES
+    "${CMAKE_CURRENT_SOURCE_DIR}/focus/focus_align.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/focus/focus_pyramid.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/focus/focus_session.cpp"
+)
+
+add_library(focus_core STATIC ${FOCUS_CORE_SOURCES})
+set_target_properties(focus_core PROPERTIES
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+    POSITION_INDEPENDENT_CODE ON
+)
+target_include_directories(focus_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_options(focus_core PRIVATE
+    -O3
+    -fexceptions
+    -Wall
+    -Wextra
+    -Wno-unused-parameter
+)
+target_link_libraries(focus_core PUBLIC astro_core libraw_r m)
+if(NOT ANDROID)
+    target_link_libraries(focus_core PUBLIC Threads::Threads)
+endif()
+
 if(ANDROID)
     find_library(LOG_LIB log)
     find_library(JNIGRAPHICS_LIB jnigraphics)
 
     add_library(astro_stacker SHARED
         "${CMAKE_CURRENT_SOURCE_DIR}/jni/astro_jni.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/jni/focus_jni.cpp"
     )
     set_target_properties(astro_stacker PROPERTIES
         CXX_STANDARD 20
@@ -151,6 +178,7 @@ if(ANDROID)
     target_compile_options(astro_stacker PRIVATE -O3 -fexceptions)
     target_link_libraries(astro_stacker PRIVATE
         astro_core
+        focus_core
         ${LOG_LIB}
         ${JNIGRAPHICS_LIB}
     )
@@ -169,4 +197,16 @@ if(ASTRO_BUILD_TESTS)
     target_compile_options(astro_core_tests PRIVATE -O2 -fexceptions -Wall -Wextra)
     target_link_libraries(astro_core_tests PRIVATE astro_core)
     add_test(NAME astro_core_tests COMMAND astro_core_tests)
+
+    add_executable(focus_core_tests
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/focus_core_tests.cpp"
+    )
+    set_target_properties(focus_core_tests PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(focus_core_tests PRIVATE -O2 -fexceptions -Wall -Wextra)
+    target_link_libraries(focus_core_tests PRIVATE focus_core)
+    add_test(NAME focus_core_tests COMMAND focus_core_tests)
 endif()

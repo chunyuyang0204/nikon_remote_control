@@ -22,6 +22,37 @@ data class CaptureResult(
     val objectHandle: Long? = null,
 )
 
+enum class FocusDriveDirection(val ptpParam: Long, val label: String) {
+    INFINITY_TO_CLOSEST(1L, "拉近 (∞→近)"),
+    CLOSEST_TO_INFINITY(2L, "推远 (近→∞)"),
+}
+
+data class LiveViewFrame(
+    val jpegBytes: ByteArray,
+    val headerSize: Int,
+)
+
+data class CapturedObject(
+    val handle: Long,
+    val info: PtpObjectInfo?,
+) {
+    val filename: String get() = info?.filename.orEmpty()
+    val isJpeg: Boolean
+        get() = info?.objectFormat == PtpConstants.ObjectFormat.EXIF_JPEG ||
+            filename.endsWith(".jpg", ignoreCase = true) ||
+            filename.endsWith(".jpeg", ignoreCase = true)
+    val isRaw: Boolean
+        get() = filename.endsWith(".nef", ignoreCase = true) ||
+            filename.endsWith(".nrw", ignoreCase = true) ||
+            filename.endsWith(".dng", ignoreCase = true) ||
+            (!isJpeg && info?.objectFormat == PtpConstants.ObjectFormat.UNDEFINED)
+}
+
+data class MultiCaptureResult(
+    val response: PtpResponse,
+    val objects: List<CapturedObject> = emptyList(),
+)
+
 data class DownloadObjectResult(
     val response: PtpStreamedResponse,
     val file: File,
@@ -351,6 +382,120 @@ class NikonZDriver(
 
     suspend fun endLiveView(): PtpResponse =
         session.execute(PtpConstants.OpCode.NIKON_END_LIVE_VIEW)
+
+    suspend fun mfDrive(
+        direction: FocusDriveDirection,
+        steps: Int,
+        waitReady: Boolean = true,
+    ): PtpResponse {
+        val clamped = steps.coerceIn(1, 32767)
+        val resp = session.execute(
+            opCode = PtpConstants.OpCode.NIKON_MF_DRIVE,
+            params = longArrayOf(direction.ptpParam, clamped.toLong()),
+            timeoutMs = 10_000,
+        )
+        if (!resp.isOk || !waitReady) {
+            return resp
+        }
+        return waitDeviceReady(maxAttempts = 60, delayMs = 80L)
+    }
+
+    suspend fun mfDriveWithAutoLiveView(
+        direction: FocusDriveDirection,
+        steps: Int,
+    ): PtpResponse {
+        val first = mfDrive(direction, steps)
+        if (first.isOk) return first
+        if (first.code == PtpConstants.ResponseCode.NIKON_INVALID_STATUS ||
+            first.code == PtpConstants.ResponseCode.ACCESS_DENIED ||
+            first.code == PtpConstants.ResponseCode.GENERAL_ERROR
+        ) {
+            val lv = startLiveView()
+            if (lv.isOk) {
+                delay(150L)
+                return mfDrive(direction, steps)
+            }
+        }
+        return first
+    }
+
+    suspend fun getLiveViewImage(): LiveViewFrame? {
+        val resp = session.execute(
+            opCode = PtpConstants.OpCode.NIKON_GET_LIVE_VIEW_IMG,
+            timeoutMs = 5_000,
+            quietLog = true,
+        )
+        val data = resp.data
+        if (!resp.isOk || data == null || data.size < 4) return null
+        val soiIndex = findJpegSoiOffset(data) ?: return null
+        return LiveViewFrame(
+            jpegBytes = data.copyOfRange(soiIndex, data.size),
+            headerSize = soiIndex,
+        )
+    }
+
+    suspend fun captureToCardCollectingHandles(
+        withAf: Boolean = false,
+        settleAfterFirstMs: Long = 350L,
+        maxWaitMs: Long = 4_000L,
+    ): MultiCaptureResult {
+        val afParam = if (withAf) 0xFFFFFFFEL else 0xFFFFFFFFL
+        val resp = session.execute(
+            opCode = PtpConstants.OpCode.NIKON_INITIATE_CAPTURE_REC_IN_MEDIA,
+            params = longArrayOf(afParam, 0L),
+            timeoutMs = 10_000,
+        )
+        if (!resp.isOk) {
+            return MultiCaptureResult(resp)
+        }
+        waitDeviceReady(maxAttempts = 80, delayMs = 100L)
+
+        val handles = LinkedHashSet<Long>()
+        val startMs = System.currentTimeMillis()
+        var firstFoundAtMs: Long? = null
+        while (System.currentTimeMillis() - startMs < maxWaitMs) {
+            val events = pollEvents(quietLog = true)
+            for (evt in events) {
+                if (evt.code == PtpConstants.EventCode.OBJECT_ADDED) {
+                    if (handles.add(evt.param) && firstFoundAtMs == null) {
+                        firstFoundAtMs = System.currentTimeMillis()
+                    }
+                }
+            }
+            if (handles.size >= 2) {
+                break
+            }
+            val firstAt = firstFoundAtMs
+            if (firstAt != null && System.currentTimeMillis() - firstAt >= settleAfterFirstMs) {
+                break
+            }
+            delay(100L)
+        }
+
+        val objects = handles.map { h ->
+            CapturedObject(handle = h, info = getObjectInfo(h))
+        }
+        return MultiCaptureResult(resp, objects)
+    }
+
+    private fun findJpegSoiOffset(data: ByteArray): Int? {
+        for (i in 0 until data.size - 2) {
+            if ((data[i].toInt() and 0xFF) == 0xFF &&
+                (data[i + 1].toInt() and 0xFF) == 0xD8 &&
+                (data[i + 2].toInt() and 0xFF) == 0xFF
+            ) {
+                return i
+            }
+        }
+        for (i in 0 until data.size - 1) {
+            if ((data[i].toInt() and 0xFF) == 0xFF &&
+                (data[i + 1].toInt() and 0xFF) == 0xD8
+            ) {
+                return i
+            }
+        }
+        return null
+    }
 
     suspend fun setApplicationMode(mode: Int): PtpResponse =
         setDevicePropValue(PtpConstants.PropCode.NIKON_APPLICATION_MODE, PtpConstants.DataType.UINT8, mode.toLong())
