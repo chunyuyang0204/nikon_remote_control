@@ -182,7 +182,7 @@ VendorExt    : Microsoft.com/DeviceServices: 1.0 (id=0xFFFFFFFF)
 --- 0x90CA Vendor Properties (0) ---
 
 --- Key Property Descriptors ---
-  0x5001 (BatteryLevel): type=0x0002 rw=RO cur=100% [raw=100 (0x00000064)] form=Range(min=Numeric(value=1, dataType=2), max=Numeric(value=100, dataType=2), step=Numeric(value=1, dataType=2))
+  0x5001 (BatteryLevel): type=0x0002 rw=RO cur=80% [raw=80 (0x00000050)] form=Range(min=Numeric(value=1, dataType=2), max=Numeric(value=100, dataType=2), step=Numeric(value=1, dataType=2))
   0x5005 (WhiteBalance): type=0x0004 rw=RW cur=2 [raw=2 (0x00000002)] form=Enum(10): [2, 4, 5, 6, 7, 32784, 32785, 32786, 32787, 32790]
   0x5007 (FNumber): type=0x0004 rw=RO cur=f/4 [raw=400 (0x00000190)] form=Enum(16): [f/4, f/4.5, f/5, f/5.6, f/6.3, f/7.1, f/8, f/9, f/10, f/11, f/13, f/14, f/16, f/18, f/20, f/22]
   0x500D (ExposureTime): type=0x0006 rw=RO cur=1/30s [raw=333 (0x0000014D)] form=Enum(1): [1/30s]
@@ -191,3 +191,9 @@ VendorExt    : Microsoft.com/DeviceServices: 1.0 (id=0xFFFFFFFF)
   0x5010 (ExposureBias): type=0x0003 rw=RW cur=0.0 EV [raw=0 (0x00000000)] form=Enum(31): [-5.0 EV, -4.7 EV, -4.3 EV, -4.0 EV, -3.7 EV, -3.3 EV, -3.0 EV, -2.7 EV, -2.3 EV, -2.0 EV, -1.7 EV, -1.3 EV, -1.0 EV, -0.7 EV, -0.3 EV, 0.0 EV, +0.3 EV, +0.7 EV, +1.0 EV, +1.3 EV, +1.7 EV, +2.0 EV, +2.3 EV, +2.7 EV, +3.0 EV, +3.3 EV, +3.7 EV, +4.0 EV, +4.3 EV, +4.7 EV, +5.0 EV]
   0xD054 (AutoISO): type=0x0002 rw=RW cur=1 [raw=1 (0x00000001)] form=Range(min=Numeric(value=0, dataType=2), max=Numeric(value=1, dataType=2), step=Numeric(value=1, dataType=2))
   0xD100 (Nikon_ShutterSpeed): type=0x0006 rw=RO cur=1/30s [raw=65566 (0x0001001E)] form=Enum(1): [1/30s]
+  0xD1A2 (Nikon_MovieFNumber): type=0x0002 rw=RO cur=f/0 [raw=0 (0x00000000)] form=Range(min=Numeric(value=0, dataType=2), max=Numeric(value=1, dataType=2), step=Numeric(value=1, dataType=2))
+  0xD1A4 (Nikon_MovieISO): type=0x0006 rw=RO cur=ISO 0 [raw=0 (0x00000000)] form=None
+  0xD1A6 (Nikon_LiveViewSelector): type=0x0002 rw=RO cur=0 [raw=0 (0x00000000)] form=Enum(2): [0, 1]
+  0xD1A8 (Nikon_MovieShutterSpeed): type=0x0006 rw=RO cur=1/60s [raw=65596 (0x0001003C)] form=Enum(1): [1/60s]
+  0xD1F0 (Nikon_ApplicationMode): <unavailable>
+  0xD1F1 (Nikon_RecordingMedia): type=0x0006 rw=RO cur=1540 [raw=1540 (0x00000604)] form=Range(min=Numeric(value=0, dataType=6), max=Numeric(value=4294967295, dataType=6), step=Numeric(value=1, dataType=6))

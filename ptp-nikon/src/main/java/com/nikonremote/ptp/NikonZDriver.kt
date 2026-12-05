@@ -44,6 +44,7 @@ class NikonZDriver(
         private set
 
     private val propDescCache = LinkedHashMap<Int, PtpDevicePropDesc>()
+    private var supportsNikonShutterSpeed: Boolean = false
 
     suspend fun openAndInspect(): NikonSessionSnapshot {
         val openResp = session.execute(PtpConstants.OpCode.OPEN_SESSION, longArrayOf(1L))
@@ -75,6 +76,9 @@ class NikonZDriver(
             .distinct()
             .sorted()
             .toIntArray()
+
+        supportsNikonShutterSpeed = merged.contains(PtpConstants.PropCode.NIKON_SHUTTER_SPEED) ||
+            (getDevicePropDesc(PtpConstants.PropCode.NIKON_SHUTTER_SPEED) != null)
 
         val profile = NikonQuirkProfile.matchModel(deviceInfo.model)
         val snap = NikonSessionSnapshot(
@@ -360,6 +364,28 @@ class NikonZDriver(
         return resp
     }
 
+    suspend fun setExposureMode(mode: ExposureMode): PtpResponse {
+        val rawValue = when (mode) {
+            ExposureMode.M -> 0x0001L
+            ExposureMode.P -> 0x0002L
+            ExposureMode.A -> 0x0003L
+            ExposureMode.S -> 0x0004L
+            else -> throw IllegalArgumentException("Unsupported target ExposureMode: $mode")
+        }
+        val propCode = PtpConstants.PropCode.EXPOSURE_PROGRAM_MODE
+        val desc = propDescCache[propCode] ?: getDevicePropDesc(propCode)
+            ?: throw IOException("ExposureProgramMode (0x500E) descriptor unavailable")
+        val resp = setDevicePropValue(propCode, desc.dataType, rawValue, refreshCache = true)
+        if (resp.isOk) {
+            propDescCache.remove(PtpConstants.PropCode.F_NUMBER)
+            propDescCache.remove(PtpConstants.PropCode.NIKON_SHUTTER_SPEED)
+            propDescCache.remove(PtpConstants.PropCode.EXPOSURE_TIME)
+            propDescCache.remove(PtpConstants.PropCode.EXPOSURE_INDEX_ISO)
+            propDescCache.remove(PtpConstants.PropCode.EXPOSURE_BIAS_COMPENSATION)
+        }
+        return resp
+    }
+
     suspend fun setHostMode(enabled: Boolean): PtpResponse {
         val modeParam = if (enabled) 1L else 0L
         return session.execute(PtpConstants.OpCode.NIKON_CHANGE_CAMERA_MODE, longArrayOf(modeParam))
@@ -407,6 +433,12 @@ class NikonZDriver(
                 PtpConstants.PropCode.EXPOSURE_BIAS_COMPENSATION,
                 PtpConstants.PropCode.AUTO_ISO,
                 PtpConstants.PropCode.NIKON_SHUTTER_SPEED,
+                PtpConstants.PropCode.NIKON_MOVIE_F_NUMBER,
+                PtpConstants.PropCode.NIKON_MOVIE_ISO,
+                PtpConstants.PropCode.NIKON_LIVE_VIEW_SELECTOR,
+                PtpConstants.PropCode.NIKON_MOVIE_SHUTTER_SPEED,
+                PtpConstants.PropCode.NIKON_APPLICATION_MODE,
+                PtpConstants.PropCode.NIKON_RECORDING_MEDIA,
             ) + dynamicLiveViewAndSystemProps
         ).distinct()
         for (prop in keyProps) {
@@ -460,7 +492,7 @@ class NikonZDriver(
         return when (propertyId) {
             CameraPropertyId.F_NUMBER -> PtpConstants.PropCode.F_NUMBER
             CameraPropertyId.SHUTTER_SPEED -> {
-                if (snap == null || snap.allPropCodes.contains(PtpConstants.PropCode.NIKON_SHUTTER_SPEED)) {
+                if (snapshot == null || supportsNikonShutterSpeed) {
                     PtpConstants.PropCode.NIKON_SHUTTER_SPEED
                 } else {
                     PtpConstants.PropCode.EXPOSURE_TIME

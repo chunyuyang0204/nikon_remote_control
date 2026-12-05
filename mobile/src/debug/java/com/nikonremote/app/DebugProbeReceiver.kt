@@ -198,59 +198,81 @@ class DebugProbeReceiver : BroadcastReceiver() {
     }
 
     private suspend fun runBulb(driver: NikonZDriver, log: (String) -> Unit) {
-        val state = driver.readCoreExposureState()
-        val shutterProp = state.properties[CameraPropertyId.SHUTTER_SPEED]
+        var state = driver.readCoreExposureState()
+        var shutterProp = state.properties[CameraPropertyId.SHUTTER_SPEED]
         log("Bulb pre-check: mode=${state.exposureMode}, shutter=${shutterProp?.currentLabel} (raw=${shutterProp?.currentRawValue?.let { PtpConstants.formatHex32(it) }})")
-        if (state.exposureMode != ExposureMode.M) {
-            log("SKIP Bulb: camera is in ${state.exposureMode}, must be in M mode")
-            return
-        }
-        val origRaw = shutterProp?.currentRawValue
-        val hasBulbOption = shutterProp?.options?.any { it.rawValue == NikonFormatters.NIKON_SHUTTER_BULB } == true
-        if (!hasBulbOption) {
-            log("SKIP Bulb: 0xFFFFFFFF not present in 0xD100 options (count=${shutterProp?.options?.size})")
-            return
-        }
 
-        var changedShutter = false
+        var origMode: ExposureMode? = null
         try {
-            if (origRaw != NikonFormatters.NIKON_SHUTTER_BULB) {
-                val setBulb = driver.setProperty(CameraPropertyId.SHUTTER_SPEED, NikonFormatters.NIKON_SHUTTER_BULB)
-                log("Set shutter=Bulb -> ${PtpConstants.ResponseCode.nameOf(setBulb.code)}")
-                if (!setBulb.isOk) return
-                changedShutter = true
+            if (state.exposureMode != ExposureMode.M) {
+                val modeDesc = driver.getDevicePropDesc(PtpConstants.PropCode.EXPOSURE_PROGRAM_MODE)
+                if (modeDesc?.isWritable == true) {
+                    origMode = state.exposureMode
+                    val switchResp = driver.setExposureMode(ExposureMode.M)
+                    log("Remote switch ${state.exposureMode} -> M: ${PtpConstants.ResponseCode.nameOf(switchResp.code)} (${PtpConstants.formatHex16(switchResp.code)})")
+                    if (!switchResp.isOk) return
+                    state = driver.readCoreExposureState()
+                    shutterProp = state.properties[CameraPropertyId.SHUTTER_SPEED]
+                    val tail = shutterProp?.options?.takeLast(12)?.joinToString(", ") { it.label } ?: ""
+                    log("M-mode shutter options (${shutterProp?.options?.size ?: 0}): tail=[$tail]")
+                } else {
+                    log("SKIP Bulb: camera is in ${state.exposureMode} and 0x500E is read-only")
+                    return
+                }
             }
 
-            val startResp = driver.startBulb()
-            log("StartBulb(0x9207) -> ${PtpConstants.ResponseCode.nameOf(startResp.code)} (${PtpConstants.formatHex16(startResp.code)})")
-            if (startResp.isOk) {
-                try {
-                    delay(1500L)
-                } finally {
-                    val stopResp = driver.stopBulb()
-                    log("StopBulb(0x920C) -> ${PtpConstants.ResponseCode.nameOf(stopResp.code)} (${PtpConstants.formatHex16(stopResp.code)})")
+            val origRaw = shutterProp?.currentRawValue
+            val hasBulbOption = shutterProp?.options?.any { it.rawValue == NikonFormatters.NIKON_SHUTTER_BULB } == true
+            if (!hasBulbOption) {
+                log("SKIP Bulb: 0xFFFFFFFF not present in 0xD100 options (count=${shutterProp?.options?.size})")
+                return
+            }
+
+            var changedShutter = false
+            try {
+                if (origRaw != NikonFormatters.NIKON_SHUTTER_BULB) {
+                    val setBulb = driver.setProperty(CameraPropertyId.SHUTTER_SPEED, NikonFormatters.NIKON_SHUTTER_BULB)
+                    log("Set shutter=Bulb -> ${PtpConstants.ResponseCode.nameOf(setBulb.code)}")
+                    if (!setBulb.isOk) return
+                    changedShutter = true
                 }
-                var bulbHandle: Long? = null
-                for (i in 0 until 20) {
-                    val events = driver.pollEvents(quietLog = true)
-                    val added = events.firstOrNull { it.code == PtpConstants.EventCode.OBJECT_ADDED }
-                    if (added != null) {
-                        bulbHandle = added.param
-                        break
+
+                val startResp = driver.startBulb()
+                log("StartBulb(0x9207) -> ${PtpConstants.ResponseCode.nameOf(startResp.code)} (${PtpConstants.formatHex16(startResp.code)})")
+                if (startResp.isOk) {
+                    try {
+                        delay(1500L)
+                    } finally {
+                        val stopResp = driver.stopBulb()
+                        log("StopBulb(0x920C) -> ${PtpConstants.ResponseCode.nameOf(stopResp.code)} (${PtpConstants.formatHex16(stopResp.code)})")
                     }
-                    delay(120L)
+                    var bulbHandle: Long? = null
+                    for (i in 0 until 20) {
+                        val events = driver.pollEvents(quietLog = true)
+                        val added = events.firstOrNull { it.code == PtpConstants.EventCode.OBJECT_ADDED }
+                        if (added != null) {
+                            bulbHandle = added.param
+                            break
+                        }
+                        delay(120L)
+                    }
+                    if (bulbHandle != null) {
+                        val thumb = driver.getThumb(bulbHandle)
+                        log("Bulb ObjectAdded=${PtpConstants.formatHex32(bulbHandle)}, thumbBytes=${thumb?.size ?: 0}")
+                    } else {
+                        log("Bulb ObjectAdded not observed within poll window")
+                    }
                 }
-                if (bulbHandle != null) {
-                    val thumb = driver.getThumb(bulbHandle)
-                    log("Bulb ObjectAdded=${PtpConstants.formatHex32(bulbHandle)}, thumbBytes=${thumb?.size ?: 0}")
-                } else {
-                    log("Bulb ObjectAdded not observed within poll window")
+            } finally {
+                if (changedShutter && origRaw != null) {
+                    val restore = driver.setPropertyWithRetry(CameraPropertyId.SHUTTER_SPEED, origRaw)
+                    log("Restored shutter=${NikonFormatters.formatNikonShutterSpeed(origRaw)} -> ${PtpConstants.ResponseCode.nameOf(restore.code)}")
                 }
             }
         } finally {
-            if (changedShutter && origRaw != null) {
-                val restore = driver.setPropertyWithRetry(CameraPropertyId.SHUTTER_SPEED, origRaw)
-                log("Restored shutter=${NikonFormatters.formatNikonShutterSpeed(origRaw)} -> ${PtpConstants.ResponseCode.nameOf(restore.code)}")
+            if (origMode != null && origMode != ExposureMode.UNKNOWN && origMode != ExposureMode.AUTO) {
+                val restoreMode = driver.setExposureMode(origMode)
+                log("Restored ExposureMode -> $origMode: ${PtpConstants.ResponseCode.nameOf(restoreMode.code)}")
             }
         }
     }

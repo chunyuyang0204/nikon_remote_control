@@ -171,7 +171,69 @@ class PtpCodecAndDriverTest {
         }
     }
 
-    private fun buildFakeDeviceInfo(model: String): ByteArray {
+    @Test
+    fun `NikonZDriver probes 0xD100 directly when 0x90CA is absent and supports setExposureMode`() = runTest {
+        val transport = FakePtpTransport()
+        val driver = NikonZDriver(PtpSession(transport))
+
+        // 1. OpenSession
+        transport.enqueueResponse(PtpConstants.ResponseCode.OK, txId = 0)
+        // 2. GetDeviceInfo WITHOUT 0x90CA (like Nikon Z8)
+        transport.enqueueData(
+            PtpConstants.OpCode.GET_DEVICE_INFO,
+            txId = 1,
+            payload = buildFakeDeviceInfo("Z 8", includeVendorPropOpcode = false),
+        )
+        transport.enqueueResponse(PtpConstants.ResponseCode.OK, txId = 1)
+        // 3. Direct probe of 0xD100 during openAndInspect
+        val shutterDesc = PtpWriter().apply {
+            writeUint16(PtpConstants.PropCode.NIKON_SHUTTER_SPEED)
+            writeUint16(PtpConstants.DataType.UINT32)
+            writeUint8(0x01)
+            writeUint32(0x0001007DL)
+            writeUint32(0xFFFFFFFFL)
+            writeUint8(0x02)
+            writeUint16(2)
+            writeUint32(0x0001007DL)
+            writeUint32(0xFFFFFFFFL)
+        }
+        transport.enqueueData(PtpConstants.OpCode.GET_DEVICE_PROP_DESC, txId = 2, payload = shutterDesc.toByteArray())
+        transport.enqueueResponse(PtpConstants.ResponseCode.OK, txId = 2)
+
+        val snap = driver.openAndInspect()
+        assertEquals(NikonQuirkProfile.Z8, snap.quirkProfile)
+
+        // 4. setExposureMode(M) -> fetches 0x500E desc, writes 0x0001, refreshes 0x500E desc
+        fun modeDescPayload(cur: Int): ByteArray = PtpWriter().apply {
+            writeUint16(PtpConstants.PropCode.EXPOSURE_PROGRAM_MODE)
+            writeUint16(PtpConstants.DataType.UINT16)
+            writeUint8(0x01)
+            writeUint16(0x0002)
+            writeUint16(cur)
+            writeUint8(0x02)
+            writeUint16(2)
+            writeUint16(0x0001)
+            writeUint16(0x0002)
+        }.toByteArray()
+
+        transport.enqueueData(PtpConstants.OpCode.GET_DEVICE_PROP_DESC, txId = 3, payload = modeDescPayload(0x0002))
+        transport.enqueueResponse(PtpConstants.ResponseCode.OK, txId = 3)
+        transport.enqueueResponse(PtpConstants.ResponseCode.OK, txId = 4)
+        transport.enqueueData(PtpConstants.OpCode.GET_DEVICE_PROP_DESC, txId = 5, payload = modeDescPayload(0x0001))
+        transport.enqueueResponse(PtpConstants.ResponseCode.OK, txId = 5)
+
+        val modeResp = driver.setExposureMode(ExposureMode.M)
+        assertTrue(modeResp.isOk)
+
+        // Verify setExposureMode cleared stale 0xD100 cache, so setProperty refreshes 0xD100 and writes 0xFFFFFFFF
+        transport.enqueueData(PtpConstants.OpCode.GET_DEVICE_PROP_DESC, txId = 6, payload = shutterDesc.toByteArray())
+        transport.enqueueResponse(PtpConstants.ResponseCode.OK, txId = 6)
+        transport.enqueueResponse(PtpConstants.ResponseCode.OK, txId = 7)
+        val setShutterResp = driver.setProperty(CameraPropertyId.SHUTTER_SPEED, NikonFormatters.NIKON_SHUTTER_BULB)
+        assertTrue(setShutterResp.isOk)
+    }
+
+    private fun buildFakeDeviceInfo(model: String, includeVendorPropOpcode: Boolean = true): ByteArray {
         val w = PtpWriter()
         w.writeUint16(100) // standardVersion
         w.writeUint32(0x0000000AL) // vendorExtensionId
@@ -179,14 +241,16 @@ class PtpCodecAndDriverTest {
         w.writePtpString("Nikon")
         w.writeUint16(0)
         // operationsSupported
-        val ops = intArrayOf(
-            PtpConstants.OpCode.GET_DEVICE_INFO,
-            PtpConstants.OpCode.OPEN_SESSION,
-            PtpConstants.OpCode.NIKON_GET_VENDOR_PROP_CODES,
-            PtpConstants.OpCode.NIKON_INITIATE_CAPTURE_REC_IN_MEDIA,
-            PtpConstants.OpCode.NIKON_DEVICE_READY,
-            PtpConstants.OpCode.NIKON_GET_EVENT,
-        )
+        val ops = buildList {
+            add(PtpConstants.OpCode.GET_DEVICE_INFO)
+            add(PtpConstants.OpCode.OPEN_SESSION)
+            if (includeVendorPropOpcode) {
+                add(PtpConstants.OpCode.NIKON_GET_VENDOR_PROP_CODES)
+            }
+            add(PtpConstants.OpCode.NIKON_INITIATE_CAPTURE_REC_IN_MEDIA)
+            add(PtpConstants.OpCode.NIKON_DEVICE_READY)
+            add(PtpConstants.OpCode.NIKON_GET_EVENT)
+        }.toIntArray()
         w.writeUint32(ops.size.toLong())
         ops.forEach { w.writeUint16(it) }
         // eventsSupported
