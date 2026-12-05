@@ -46,3 +46,17 @@ data class StackSummary(
     val success: Boolean,
     val message: String,
 )
+
+@Serializable
+data class RawInspectResult(
+    val success: Boolean,
+    val width: Int,
+    val height: Int,
+    val bayerPattern: String,
+    val whiteLevel: Float,
+    val iso: Float,
+    val shutterSec: Float,
+    val cameraModel: String,
+    val decodeMs: Long,
+    val error: String,
+)

@@ -5,6 +5,9 @@ import com.nikonremote.shared.model.ExposureMode
 import com.nikonremote.shared.model.PropertyOption
 import com.nikonremote.shared.model.PropertyState
 import kotlinx.coroutines.delay
+import java.io.BufferedOutputStream
+import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 
 data class NikonSessionSnapshot(
@@ -17,6 +20,13 @@ data class NikonSessionSnapshot(
 data class CaptureResult(
     val response: PtpResponse,
     val objectHandle: Long? = null,
+)
+
+data class DownloadObjectResult(
+    val response: PtpStreamedResponse,
+    val file: File,
+    val bytesWritten: Long,
+    val elapsedMs: Long,
 )
 
 data class CoreExposureSnapshot(
@@ -129,6 +139,26 @@ class NikonZDriver(
         return setDevicePropValue(propCode, desc.dataType, rawValue)
     }
 
+    suspend fun setPropertyWithRetry(
+        propertyId: CameraPropertyId,
+        rawValue: Long,
+        maxAttempts: Int = 10,
+        delayMs: Long = 150L,
+    ): PtpResponse {
+        var resp = setProperty(propertyId, rawValue)
+        var attempts = 1
+        while (
+            (resp.code == PtpConstants.ResponseCode.DEVICE_BUSY ||
+                resp.code == PtpConstants.ResponseCode.NIKON_CAPTURE_BUSY) &&
+            attempts < maxAttempts
+        ) {
+            delay(delayMs)
+            resp = setProperty(propertyId, rawValue)
+            attempts++
+        }
+        return resp
+    }
+
     suspend fun readCoreExposureState(): CoreExposureSnapshot {
         val profile = snapshot?.quirkProfile ?: NikonQuirkProfile.GenericZ
 
@@ -181,7 +211,11 @@ class NikonZDriver(
     suspend fun waitDeviceReady(maxAttempts: Int = 40, delayMs: Long = 100L): PtpResponse {
         var lastResp = session.execute(PtpConstants.OpCode.NIKON_DEVICE_READY, quietLog = true)
         var attempts = 1
-        while (lastResp.code == PtpConstants.ResponseCode.DEVICE_BUSY && attempts < maxAttempts) {
+        while (
+            (lastResp.code == PtpConstants.ResponseCode.DEVICE_BUSY ||
+                lastResp.code == PtpConstants.ResponseCode.NIKON_CAPTURE_BUSY) &&
+            attempts < maxAttempts
+        ) {
             delay(delayMs)
             lastResp = session.execute(PtpConstants.OpCode.NIKON_DEVICE_READY, quietLog = true)
             attempts++
@@ -232,6 +266,57 @@ class NikonZDriver(
             timeoutMs = 10_000,
         )
         return if (resp.isOk) resp.data else null
+    }
+
+    suspend fun getStorageIds(): LongArray {
+        val resp = session.execute(PtpConstants.OpCode.GET_STORAGE_IDS, timeoutMs = 5000)
+        if (!resp.isOk || resp.data == null) return longArrayOf()
+        return PtpReader(resp.data).readUint32Array()
+    }
+
+    suspend fun getObjectHandles(storageId: Long = 0xFFFFFFFFL): LongArray {
+        val resp = session.execute(
+            opCode = PtpConstants.OpCode.GET_OBJECT_HANDLES,
+            params = longArrayOf(storageId, 0L, 0L),
+            timeoutMs = 10_000,
+        )
+        if (!resp.isOk || resp.data == null) return longArrayOf()
+        return PtpReader(resp.data).readUint32Array()
+    }
+
+    suspend fun getObjectInfo(objectHandle: Long): PtpObjectInfo? {
+        val resp = session.execute(
+            opCode = PtpConstants.OpCode.GET_OBJECT_INFO,
+            params = longArrayOf(objectHandle),
+            timeoutMs = 5000,
+            quietLog = true,
+        )
+        if (!resp.isOk || resp.data == null) return null
+        return PtpObjectInfo.parse(resp.data)
+    }
+
+    suspend fun downloadObjectToFile(
+        objectHandle: Long,
+        destFile: File,
+        timeoutMs: Int = 30_000,
+    ): DownloadObjectResult {
+        destFile.parentFile?.mkdirs()
+        val t0 = System.currentTimeMillis()
+        val resp = BufferedOutputStream(FileOutputStream(destFile), 64 * 1024).use { out ->
+            session.executeToStream(
+                opCode = PtpConstants.OpCode.GET_OBJECT,
+                params = longArrayOf(objectHandle),
+                output = out,
+                timeoutMs = timeoutMs,
+            )
+        }
+        val elapsed = System.currentTimeMillis() - t0
+        return DownloadObjectResult(
+            response = resp,
+            file = destFile,
+            bytesWritten = resp.streamedBytes,
+            elapsedMs = elapsed,
+        )
     }
 
     suspend fun startBulb(): PtpResponse {

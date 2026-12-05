@@ -7,6 +7,7 @@
 #include "core/stacker.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <iomanip>
@@ -114,6 +115,34 @@ extern "C" {
 JNIEXPORT jstring JNICALL
 Java_com_nikonremote_astro_AstroStackerNative_nativeLibRawVersion(JNIEnv* env, jobject) {
     return env->NewStringUTF(astro::libraw_version_string().c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_nikonremote_astro_AstroStackerNative_nativeInspectRawFile(JNIEnv* env, jobject, jstring jpath) {
+    const std::string path = jstring_to_std(env, jpath);
+    astro::BayerImageU16 out;
+    astro::RawMetadata meta;
+    std::string err;
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = astro::decode_raw_bayer(path, out, meta, err);
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(4);
+    oss << "{"
+        << "\"success\":" << (ok ? "true" : "false") << ","
+        << "\"width\":" << meta.width << ","
+        << "\"height\":" << meta.height << ","
+        << "\"bayerPattern\":\"" << astro::bayer_pattern_to_string(meta.pattern) << "\","
+        << "\"whiteLevel\":" << safe_json_float(meta.white_level) << ","
+        << "\"iso\":" << safe_json_float(meta.iso) << ","
+        << "\"shutterSec\":" << safe_json_float(meta.shutter_sec) << ","
+        << "\"cameraModel\":\"" << json_escape(meta.camera_model) << "\","
+        << "\"decodeMs\":" << elapsed_ms << ","
+        << "\"error\":\"" << json_escape(err) << "\""
+        << "}";
+    return env->NewStringUTF(oss.str().c_str());
 }
 
 JNIEXPORT jstring JNICALL

@@ -113,6 +113,11 @@ class AstroStackerSession(
 
         fun libRawVersion(): String = AstroStackerNative.nativeLibRawVersion()
 
+        suspend fun inspectRawFile(rawPath: String): RawInspectResult = withContext(Dispatchers.Default) {
+            val jsonStr = AstroStackerNative.nativeInspectRawFile(rawPath)
+            json.decodeFromString(RawInspectResult.serializer(), jsonStr)
+        }
+
         suspend fun buildMasterBias(
             rawPaths: List<String>,
             outFitsPath: String,

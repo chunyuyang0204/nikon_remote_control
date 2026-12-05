@@ -15,12 +15,15 @@ object PtpConstants {
         const val OPEN_SESSION = 0x1002
         const val CLOSE_SESSION = 0x1003
         const val GET_STORAGE_IDS = 0x1004
+        const val GET_OBJECT_HANDLES = 0x1007
         const val GET_OBJECT_INFO = 0x1008
+        const val GET_OBJECT = 0x1009
         const val GET_THUMB = 0x100A
         const val INITIATE_CAPTURE = 0x100E
         const val GET_DEVICE_PROP_DESC = 0x1014
         const val GET_DEVICE_PROP_VALUE = 0x1015
         const val SET_DEVICE_PROP_VALUE = 0x1016
+        const val GET_PARTIAL_OBJECT = 0x101B
 
         // Nikon vendor extensions
         const val NIKON_CAPTURE = 0x90C0
@@ -42,12 +45,15 @@ object PtpConstants {
             OPEN_SESSION -> "OpenSession"
             CLOSE_SESSION -> "CloseSession"
             GET_STORAGE_IDS -> "GetStorageIDs"
+            GET_OBJECT_HANDLES -> "GetObjectHandles"
             GET_OBJECT_INFO -> "GetObjectInfo"
+            GET_OBJECT -> "GetObject"
             GET_THUMB -> "GetThumb"
             INITIATE_CAPTURE -> "InitiateCapture"
             GET_DEVICE_PROP_DESC -> "GetDevicePropDesc"
             GET_DEVICE_PROP_VALUE -> "GetDevicePropValue"
             SET_DEVICE_PROP_VALUE -> "SetDevicePropValue"
+            GET_PARTIAL_OBJECT -> "GetPartialObject"
             NIKON_CAPTURE -> "Nikon_Capture"
             NIKON_AF_DRIVE -> "Nikon_AfDrive"
             NIKON_CHANGE_CAMERA_MODE -> "Nikon_ChangeCameraMode"
@@ -93,6 +99,7 @@ object PtpConstants {
         const val NIKON_OUT_OF_FOCUS = 0xA002
         const val NIKON_CHANGE_CAMERA_MODE_FAILED = 0xA003
         const val NIKON_INVALID_STATUS = 0xA004
+        const val NIKON_CAPTURE_BUSY = 0xA200
 
         fun nameOf(code: Int): String = when (code) {
             OK -> "OK"
@@ -120,6 +127,7 @@ object PtpConstants {
             NIKON_OUT_OF_FOCUS -> "Nikon_OutOfFocus"
             NIKON_CHANGE_CAMERA_MODE_FAILED -> "Nikon_ChangeCameraModeFailed"
             NIKON_INVALID_STATUS -> "Nikon_InvalidStatus"
+            NIKON_CAPTURE_BUSY -> "Nikon_CaptureBusy"
             else -> "Resp_${formatHex16(code)}"
         }
     }

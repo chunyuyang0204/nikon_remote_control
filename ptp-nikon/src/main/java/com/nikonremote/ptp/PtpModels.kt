@@ -161,6 +161,57 @@ data class PtpEvent(
     }
 }
 
+data class PtpObjectInfo(
+    val storageId: Long,
+    val objectFormat: Int,
+    val protectionStatus: Int,
+    val compressedSize: Long,
+    val thumbFormat: Int,
+    val thumbCompressedSize: Long,
+    val imagePixWidth: Long,
+    val imagePixHeight: Long,
+    val filename: String,
+    val captureDate: String,
+) {
+    val isNef: Boolean
+        get() = filename.endsWith(".NEF", ignoreCase = true) || objectFormat == 0x3000
+
+    companion object {
+        fun parse(bytes: ByteArray): PtpObjectInfo {
+            val r = PtpReader(bytes)
+            val storageId = r.readUint32()
+            val objectFormat = r.readUint16()
+            val protectionStatus = r.readUint16()
+            val compressedSize = r.readUint32()
+            val thumbFormat = r.readUint16()
+            val thumbCompressedSize = r.readUint32()
+            r.readUint32() // thumbPixWidth
+            r.readUint32() // thumbPixHeight
+            val imagePixWidth = r.readUint32()
+            val imagePixHeight = r.readUint32()
+            r.readUint32() // imageBitDepth
+            r.readUint32() // parentObject
+            r.readUint16() // associationType
+            r.readUint32() // associationDesc
+            r.readUint32() // sequenceNumber
+            val filename = if (r.remaining() > 0) r.readPtpString() else ""
+            val captureDate = if (r.remaining() > 0) r.readPtpString() else ""
+            return PtpObjectInfo(
+                storageId = storageId,
+                objectFormat = objectFormat,
+                protectionStatus = protectionStatus,
+                compressedSize = compressedSize,
+                thumbFormat = thumbFormat,
+                thumbCompressedSize = thumbCompressedSize,
+                imagePixWidth = imagePixWidth,
+                imagePixHeight = imagePixHeight,
+                filename = filename,
+                captureDate = captureDate,
+            )
+        }
+    }
+}
+
 data class PtpLogEntry(
     val timestampMs: Long,
     val tag: String,

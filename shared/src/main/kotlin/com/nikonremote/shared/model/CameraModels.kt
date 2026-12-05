@@ -57,6 +57,17 @@ data class CameraCapabilities(
 )
 
 @Serializable
+data class ThumbMetadata(
+    val summary: String,
+    val capturedAtMs: Long,
+    val width: Int = 0,
+    val height: Int = 0,
+    val shutterLabel: String = "",
+    val fNumberLabel: String = "",
+    val isoLabel: String = "",
+)
+
+@Serializable
 data class CameraStateSnapshot(
     val connectionState: CameraConnectionState = CameraConnectionState.DISCONNECTED,
     val model: String = "",
@@ -66,15 +77,51 @@ data class CameraStateSnapshot(
     val bulbActive: Boolean = false,
     val bulbStartEpochMs: Long? = null,
     val bulbTargetSeconds: Int? = null,
+    val bulbUsesNativeShutter: Boolean = false,
     val movieRecording: Boolean = false,
     val movieStartEpochMs: Long? = null,
     val intervalActive: Boolean = false,
     val intervalCompletedShots: Int = 0,
     val intervalTotalShots: Int = 0,
+    val intervalSeconds: Int = 0,
+    val intervalNextShotEpochMs: Long? = null,
     val propertyValues: Map<CameraPropertyId, PropertyState> = emptyMap(),
     val statusMessage: String = "",
     val updatedAtMs: Long = 0L,
 )
+
+fun CameraStateSnapshot.toLightweightForDataLayer(): CameraStateSnapshot {
+    if (propertyValues.values.all { it.options.isEmpty() }) return this
+    val compactProps = propertyValues.mapValues { (_, state) ->
+        if (state.options.isEmpty()) state else state.copy(options = emptyList())
+    }
+    return copy(propertyValues = compactProps)
+}
+
+fun CameraStateSnapshot.mergeWithCapabilities(capabilities: CameraCapabilities?): CameraStateSnapshot {
+    if (capabilities == null || capabilities.properties.isEmpty()) return this
+    val merged = LinkedHashMap<CameraPropertyId, PropertyState>()
+    for (id in CameraPropertyId.entries) {
+        val live = propertyValues[id]
+        val cap = capabilities.properties[id]
+        val combined = when {
+            live != null && cap != null -> {
+                if (live.options.isEmpty() && cap.options.isNotEmpty()) {
+                    live.copy(options = cap.options)
+                } else {
+                    live
+                }
+            }
+            live != null -> live
+            cap != null -> cap
+            else -> null
+        }
+        if (combined != null) {
+            merged[id] = combined
+        }
+    }
+    return copy(propertyValues = merged)
+}
 
 @Serializable
 sealed interface RemoteCommand {
@@ -137,6 +184,11 @@ sealed interface RemoteCommand {
     data class SetHostMode(
         override val seq: Long,
         val enabled: Boolean,
+    ) : RemoteCommand
+
+    @Serializable
+    data class RequestSync(
+        override val seq: Long,
     ) : RemoteCommand
 }
 

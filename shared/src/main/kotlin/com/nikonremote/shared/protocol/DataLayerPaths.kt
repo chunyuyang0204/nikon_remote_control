@@ -2,6 +2,7 @@ package com.nikonremote.shared.protocol
 
 object DataLayerPaths {
     const val CAPABILITY_PHONE_HOST = "nikon_camera_host"
+    const val CAPABILITY_WATCH_CONTROLLER = "nikon_watch_controller"
 
     const val PATH_CAPABILITIES = "/camera/capabilities"
     const val PATH_STATE = "/camera/state"
@@ -17,6 +18,7 @@ object DataLayerPaths {
     const val PATH_CMD_INTERVAL_START = "/cmd/interval/start"
     const val PATH_CMD_INTERVAL_STOP = "/cmd/interval/stop"
     const val PATH_CMD_HOST_MODE = "/cmd/host_mode"
+    const val PATH_CMD_SYNC = "/cmd/sync"
     const val PATH_CMD_ACK = "/cmd/ack"
 
     const val ASSET_THUMB_IMAGE = "thumb_image"

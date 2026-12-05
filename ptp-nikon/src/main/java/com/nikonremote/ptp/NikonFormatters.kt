@@ -6,8 +6,8 @@ import kotlin.math.abs
 
 object NikonFormatters {
     const val NIKON_SHUTTER_BULB = 0xFFFFFFFFL
+    const val NIKON_SHUTTER_X200 = 0xFFFFFFFEL
     const val NIKON_SHUTTER_TIME = 0xFFFFFFFDL
-    const val NIKON_SHUTTER_X200 = 0xFFFFFFFCL
 
     fun formatFNumber(raw: Long): String {
         val value = raw / 100.0

@@ -8,6 +8,8 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
+import java.nio.file.Files
 import java.util.ArrayDeque
 
 class PtpCodecAndDriverTest {
@@ -38,6 +40,7 @@ class PtpCodecAndDriverTest {
         assertEquals("f/2.8", NikonFormatters.formatFNumber(280L))
         assertEquals("f/8", NikonFormatters.formatFNumber(800L))
         assertEquals("Bulb", NikonFormatters.formatNikonShutterSpeed(0xFFFFFFFFL))
+        assertEquals("X200", NikonFormatters.formatNikonShutterSpeed(0xFFFFFFFEL))
         assertEquals("Time", NikonFormatters.formatNikonShutterSpeed(0xFFFFFFFDL))
         assertEquals("1/1000s", NikonFormatters.formatNikonShutterSpeed(0x000103E8L))
         assertEquals("30s", NikonFormatters.formatNikonShutterSpeed(0x001E0001L))
@@ -102,17 +105,18 @@ class PtpCodecAndDriverTest {
         assertTrue(snap.allPropCodes.contains(PtpConstants.PropCode.NIKON_SHUTTER_SPEED))
         assertTrue(snap.allPropCodes.contains(PtpConstants.PropCode.F_NUMBER))
 
-        // 4. Test captureToCard + DeviceBusy retry + ObjectAdded event
+        // 4. Test captureToCard + DeviceBusy/0xA200 retry + ObjectAdded event
         transport.enqueueResponse(PtpConstants.ResponseCode.OK, txId = 3)
-        transport.enqueueResponse(PtpConstants.ResponseCode.DEVICE_BUSY, txId = 4)
-        transport.enqueueResponse(PtpConstants.ResponseCode.OK, txId = 5)
+        transport.enqueueResponse(PtpConstants.ResponseCode.NIKON_CAPTURE_BUSY, txId = 4)
+        transport.enqueueResponse(PtpConstants.ResponseCode.DEVICE_BUSY, txId = 5)
+        transport.enqueueResponse(PtpConstants.ResponseCode.OK, txId = 6)
         val evtWriter = PtpWriter().apply {
             writeUint16(1)
             writeUint16(PtpConstants.EventCode.OBJECT_ADDED)
             writeUint32(0x10001234L)
         }
-        transport.enqueueData(PtpConstants.OpCode.NIKON_GET_EVENT, txId = 6, payload = evtWriter.toByteArray())
-        transport.enqueueResponse(PtpConstants.ResponseCode.OK, txId = 6)
+        transport.enqueueData(PtpConstants.OpCode.NIKON_GET_EVENT, txId = 7, payload = evtWriter.toByteArray())
+        transport.enqueueResponse(PtpConstants.ResponseCode.OK, txId = 7)
 
         val capture = driver.captureToCard(withAf = false, fetchObjectHandle = true)
         assertTrue(capture.response.isOk)
@@ -122,6 +126,49 @@ class PtpCodecAndDriverTest {
         val roHint = snap.quirkProfile.readOnlyHint(CameraPropertyId.ISO)
         assertTrue(roHint.contains("C"))
         assertFalse(NikonFormatters.formatExposureMode(0x0001L) != ExposureMode.M)
+
+        // 6. Test PtpObjectInfo.parse & streaming downloadObjectToFile
+        val infoWriter = PtpWriter().apply {
+            writeUint32(0x00010001L) // storageId
+            writeUint16(0x3000)      // objectFormat (NEF)
+            writeUint16(0)           // protectionStatus
+            writeUint32(4096L)       // compressedSize
+            writeUint16(0x3801)      // thumbFormat
+            writeUint32(1024L)       // thumbCompressedSize
+            writeUint32(160L)        // thumbPixWidth
+            writeUint32(120L)        // thumbPixHeight
+            writeUint32(6016L)       // imagePixWidth
+            writeUint32(4016L)       // imagePixHeight
+            writeUint32(14L)         // imageBitDepth
+            writeUint32(0L)          // parentObject
+            writeUint16(0)           // associationType
+            writeUint32(0L)          // associationDesc
+            writeUint32(1L)          // sequenceNumber
+            writePtpString("DSC_0001.NEF")
+            writePtpString("20261205T001000")
+        }
+        transport.enqueueData(PtpConstants.OpCode.GET_OBJECT_INFO, txId = 7, payload = infoWriter.toByteArray())
+        transport.enqueueResponse(PtpConstants.ResponseCode.OK, txId = 7)
+
+        val objInfo = driver.getObjectInfo(0x10001234L)!!
+        assertTrue(objInfo.isNef)
+        assertEquals("DSC_0001.NEF", objInfo.filename)
+        assertEquals(6016L, objInfo.imagePixWidth)
+        assertEquals(4016L, objInfo.imagePixHeight)
+
+        val fakeNefBytes = ByteArray(128 * 1024) { (it % 251).toByte() }
+        transport.enqueueData(PtpConstants.OpCode.GET_OBJECT, txId = 8, payload = fakeNefBytes)
+        transport.enqueueResponse(PtpConstants.ResponseCode.OK, txId = 8)
+        val tmpDir = Files.createTempDirectory("ptp_stream_test").toFile()
+        try {
+            val destFile = File(tmpDir, "test_pull.nef")
+            val dl = driver.downloadObjectToFile(0x10001234L, destFile)
+            assertTrue(dl.response.isOk)
+            assertEquals(fakeNefBytes.size.toLong(), dl.bytesWritten)
+            assertArrayEquals(fakeNefBytes, destFile.readBytes())
+        } finally {
+            tmpDir.deleteRecursively()
+        }
     }
 
     private fun buildFakeDeviceInfo(model: String): ByteArray {

@@ -9,6 +9,8 @@ internal object AstroStackerNative {
 
     external fun nativeLibRawVersion(): String
 
+    external fun nativeInspectRawFile(path: String): String
+
     external fun nativeBuildMasterBias(
         paths: Array<String>,
         outFitsPath: String,

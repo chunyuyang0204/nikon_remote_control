@@ -3,9 +3,14 @@ package com.nikonremote.app
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.hardware.usb.UsbManager
+import android.os.Debug
 import android.util.Log
+import com.nikonremote.astro.AstroStackerSession
+import com.nikonremote.astro.DemosaicMode
+import com.nikonremote.astro.StackConfig
 import com.nikonremote.ptp.NikonFormatters
 import com.nikonremote.ptp.NikonZDriver
 import com.nikonremote.ptp.PtpConstants
@@ -28,6 +33,7 @@ class DebugProbeReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != ACTION) return
         val cmd = intent.getStringExtra("cmd") ?: "dump"
+        val forceCapture = intent.getBooleanExtra("capture", false)
         val pending = goAsync()
         val appContext = context.applicationContext
 
@@ -76,6 +82,7 @@ class DebugProbeReceiver : BroadcastReceiver() {
                             "capture" -> runCapture(appContext, driver, ::log)
                             "bulb" -> runBulb(driver, ::log)
                             "movie_probe" -> runMovieProbe(driver, snap.allPropCodes, ::log)
+                            "astro_probe" -> runAstroProbe(appContext, driver, forceCapture, ::log) { writeOut(appContext, cmd, outLines) }
                             else -> log("ERROR: Unknown cmd '$cmd'")
                         }
                         log("=== DONE cmd=$cmd ===")
@@ -96,8 +103,10 @@ class DebugProbeReceiver : BroadcastReceiver() {
 
     private suspend fun runDump(context: Context, driver: NikonZDriver, log: (String) -> Unit) {
         val report = driver.buildDiagnosticReport()
+        val rawModel = driver.snapshot?.deviceInfo?.model ?: "unknown"
+        val safeModel = rawModel.trim().replace(Regex("[^A-Za-z0-9_-]+"), "_")
         val outDir = context.getExternalFilesDir(null) ?: context.filesDir
-        val file = File(outDir, "probe_z5_report.txt")
+        val file = File(outDir, "probe_${safeModel}_report.txt")
         file.writeText(report)
         log("Saved full diagnostic report (${report.length} chars) -> ${file.absolutePath}")
     }
@@ -143,12 +152,20 @@ class DebugProbeReceiver : BroadcastReceiver() {
         val r1 = driver.setHostMode(true)
         log("ChangeCameraMode(1/Host) -> ${PtpConstants.ResponseCode.nameOf(r1.code)} (${PtpConstants.formatHex16(r1.code)})")
         val batHost = driver.getDevicePropDesc(PtpConstants.PropCode.BATTERY_LEVEL)
-        log("Battery in HostMode: ${batHost?.currentValue}")
+        val modeHost = driver.getDevicePropDesc(PtpConstants.PropCode.EXPOSURE_PROGRAM_MODE)
+        log(
+            "In HostMode: Battery=${batHost?.currentValue}, " +
+                "0x500E(ExposureMode)=${modeHost?.currentValue} rw=${modeHost?.isWritable}",
+        )
 
         val r0 = driver.setHostMode(false)
         log("ChangeCameraMode(0/Camera) -> ${PtpConstants.ResponseCode.nameOf(r0.code)} (${PtpConstants.formatHex16(r0.code)})")
         val batCam = driver.getDevicePropDesc(PtpConstants.PropCode.BATTERY_LEVEL)
-        log("Battery in CameraMode: ${batCam?.currentValue}")
+        val modeCam = driver.getDevicePropDesc(PtpConstants.PropCode.EXPOSURE_PROGRAM_MODE)
+        log(
+            "In CameraMode: Battery=${batCam?.currentValue}, " +
+                "0x500E(ExposureMode)=${modeCam?.currentValue} rw=${modeCam?.isWritable}",
+        )
     }
 
     private suspend fun runAf(driver: NikonZDriver, log: (String) -> Unit) {
@@ -213,10 +230,26 @@ class DebugProbeReceiver : BroadcastReceiver() {
                     val stopResp = driver.stopBulb()
                     log("StopBulb(0x920C) -> ${PtpConstants.ResponseCode.nameOf(stopResp.code)} (${PtpConstants.formatHex16(stopResp.code)})")
                 }
+                var bulbHandle: Long? = null
+                for (i in 0 until 20) {
+                    val events = driver.pollEvents(quietLog = true)
+                    val added = events.firstOrNull { it.code == PtpConstants.EventCode.OBJECT_ADDED }
+                    if (added != null) {
+                        bulbHandle = added.param
+                        break
+                    }
+                    delay(120L)
+                }
+                if (bulbHandle != null) {
+                    val thumb = driver.getThumb(bulbHandle)
+                    log("Bulb ObjectAdded=${PtpConstants.formatHex32(bulbHandle)}, thumbBytes=${thumb?.size ?: 0}")
+                } else {
+                    log("Bulb ObjectAdded not observed within poll window")
+                }
             }
         } finally {
             if (changedShutter && origRaw != null) {
-                val restore = driver.setProperty(CameraPropertyId.SHUTTER_SPEED, origRaw)
+                val restore = driver.setPropertyWithRetry(CameraPropertyId.SHUTTER_SPEED, origRaw)
                 log("Restored shutter=${NikonFormatters.formatNikonShutterSpeed(origRaw)} -> ${PtpConstants.ResponseCode.nameOf(restore.code)}")
             }
         }
@@ -279,6 +312,211 @@ class DebugProbeReceiver : BroadcastReceiver() {
                 log("Cleanup Restore AppMode=$origAppMode -> ${PtpConstants.ResponseCode.nameOf(rRestoreApp.code)}")
             }
         }
+    }
+
+    private suspend fun runAstroProbe(
+        context: Context,
+        driver: NikonZDriver,
+        forceCapture: Boolean,
+        log: (String) -> Unit,
+        flush: () -> Unit,
+    ) {
+        log("LibRaw version=${AstroStackerSession.libRawVersion()}")
+        val state = driver.readCoreExposureState()
+        log(
+            "Exposure: mode=${state.exposureMode}, battery=${state.batteryPercent}%, " +
+                "shutter=${state.properties[CameraPropertyId.SHUTTER_SPEED]?.currentLabel}, " +
+                "f=${state.properties[CameraPropertyId.F_NUMBER]?.currentLabel}, " +
+                "iso=${state.properties[CameraPropertyId.ISO]?.currentLabel}",
+        )
+        val storageIds = driver.getStorageIds()
+        log("StorageIDs(${storageIds.size})=${storageIds.joinToString { PtpConstants.formatHex32(it) }}")
+        flush()
+
+        var targetHandle: Long? = null
+        var targetName = ""
+        if (!forceCapture) {
+            val handles = driver.getObjectHandles()
+            log("ObjectHandles total=${handles.size}")
+            val recent = handles.takeLast(20).reversed()
+            for ((idx, h) in recent.withIndex()) {
+                val info = driver.getObjectInfo(h) ?: continue
+                if (idx < 6 || info.isNef) {
+                    log(
+                        "  Obj[${PtpConstants.formatHex32(h)}] ${info.filename} " +
+                            "fmt=${PtpConstants.formatHex16(info.objectFormat)} " +
+                            "size=${info.compressedSize}B ${info.imagePixWidth}x${info.imagePixHeight} isNef=${info.isNef}",
+                    )
+                }
+                if (info.isNef && targetHandle == null) {
+                    targetHandle = h
+                    targetName = info.filename
+                }
+            }
+        }
+
+        if (targetHandle == null) {
+            log("No existing NEF selected (forceCapture=$forceCapture); triggering test capture...")
+            flush()
+            val cap = driver.captureToCard(withAf = false, fetchObjectHandle = true)
+            log(
+                "CaptureToCard -> ${PtpConstants.ResponseCode.nameOf(cap.response.code)}, " +
+                    "eventHandle=${cap.objectHandle?.let { PtpConstants.formatHex32(it) }}",
+            )
+            if (!cap.response.isOk) return
+
+            val handlesAfter = driver.getObjectHandles()
+            for (h in handlesAfter.takeLast(4).reversed()) {
+                val info = driver.getObjectInfo(h) ?: continue
+                log("  PostCapture Obj[${PtpConstants.formatHex32(h)}] ${info.filename} fmt=${PtpConstants.formatHex16(info.objectFormat)} size=${info.compressedSize}B isNef=${info.isNef}")
+                if (info.isNef && targetHandle == null) {
+                    targetHandle = h
+                    targetName = info.filename
+                }
+            }
+            val capHandle = cap.objectHandle
+            if (targetHandle == null && capHandle != null) {
+                targetHandle = capHandle
+                targetName = driver.getObjectInfo(capHandle)?.filename ?: "captured.bin"
+            }
+        }
+
+        val chosenHandle = targetHandle
+        if (chosenHandle == null) {
+            log("ERROR: Could not locate any object handle on Z5")
+            return
+        }
+
+        val outDir = context.getExternalFilesDir(null) ?: context.filesDir
+        val nefFile = File(outDir, "debug_z5.nef")
+        val dl = driver.downloadObjectToFile(chosenHandle, nefFile, timeoutMs = 45_000)
+        val mb = dl.bytesWritten / (1024.0 * 1024.0)
+        val mbps = mb / (dl.elapsedMs.coerceAtLeast(1L) / 1000.0)
+        log(
+            "GetObject(${PtpConstants.formatHex32(chosenHandle)} $targetName) -> " +
+                "${PtpConstants.ResponseCode.nameOf(dl.response.code)}, " +
+                "${"%.2f".format(mb)} MB in ${dl.elapsedMs}ms (${"%.1f".format(mbps)} MB/s)",
+        )
+        flush()
+
+        if (!dl.response.isOk || !nefFile.exists() || nefFile.length() == 0L) {
+            log("ERROR: Download failed or empty file")
+            return
+        }
+
+        val inspect = AstroStackerSession.inspectRawFile(nefFile.absolutePath)
+        log(
+            "LibRaw inspect: ok=${inspect.success}, ${inspect.width}x${inspect.height}, " +
+                "bayer=${inspect.bayerPattern}, white=${inspect.whiteLevel}, " +
+                "iso=${inspect.iso}, shutter=${inspect.shutterSec}s, " +
+                "model='${inspect.cameraModel}', decodeMs=${inspect.decodeMs}ms, err='${inspect.error}'",
+        )
+        flush()
+        if (!inspect.success) return
+
+        benchmarkStackMode(
+            mode = DemosaicMode.SUPERPIXEL_BIN2,
+            nefFile = nefFile,
+            outDir = outDir,
+            savePreviewJpeg = false,
+            log = log,
+            flush = flush,
+        )
+        benchmarkStackMode(
+            mode = DemosaicMode.MALVAR_MHC,
+            nefFile = nefFile,
+            outDir = outDir,
+            savePreviewJpeg = true,
+            log = log,
+            flush = flush,
+        )
+    }
+
+    private suspend fun benchmarkStackMode(
+        mode: DemosaicMode,
+        nefFile: File,
+        outDir: File,
+        savePreviewJpeg: Boolean,
+        log: (String) -> Unit,
+        flush: () -> Unit,
+    ) {
+        val label = mode.name
+        val nativeBeforeMb = Debug.getNativeHeapAllocatedSize() / (1024.0 * 1024.0)
+        // Strict astro detection first
+        AstroStackerSession(StackConfig(demosaicMode = mode)).use { strictSession ->
+            val t0 = System.currentTimeMillis()
+            val res = strictSession.addLightFile(nefFile.absolutePath)
+            val addMs = System.currentTimeMillis() - t0
+            log(
+                "[$label strict] addLight=${addMs}ms accepted=${res.accepted} " +
+                    "stars=${res.starCount} fwhm=${"%.2f".format(res.medianFwhm)} " +
+                    "ecc=${"%.2f".format(res.medianEccentricity)} msg='${res.message}'",
+            )
+            if (res.accepted) {
+                runPreviewAndExport(strictSession, label, outDir, savePreviewJpeg, nativeBeforeMb, log)
+                flush()
+                return
+            }
+        }
+
+        // Permissive reference pass if frame has <8 stars (e.g. indoor test shot)
+        AstroStackerSession(
+            StackConfig(
+                demosaicMode = mode,
+                minStars = 0,
+                maxFwhm = 99.0f,
+                maxEccentricity = 1.0f,
+            ),
+        ).use { session ->
+            val t0 = System.currentTimeMillis()
+            val res = session.addLightFile(nefFile.absolutePath)
+            val addMs = System.currentTimeMillis() - t0
+            log("[$label bench] addLight=${addMs}ms accepted=${res.accepted} stars=${res.starCount}")
+            if (res.accepted) {
+                runPreviewAndExport(session, label, outDir, savePreviewJpeg, nativeBeforeMb, log)
+            }
+        }
+        flush()
+    }
+
+    private suspend fun runPreviewAndExport(
+        session: AstroStackerSession,
+        label: String,
+        outDir: File,
+        savePreviewJpeg: Boolean,
+        nativeBeforeMb: Double,
+        log: (String) -> Unit,
+    ) {
+        val tPrev = System.currentTimeMillis()
+        val bmp = session.renderLivePreview(maxEdge = 1600)
+        val prevMs = System.currentTimeMillis() - tPrev
+        if (bmp != null && savePreviewJpeg) {
+            val jpg = File(outDir, "debug_preview_mhc.jpg")
+            jpg.outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 90, it) }
+            log("[$label] preview=${bmp.width}x${bmp.height} in ${prevMs}ms -> ${jpg.absolutePath} (${jpg.length() / 1024}KB)")
+        } else {
+            log("[$label] preview=${bmp?.width}x${bmp?.height} in ${prevMs}ms")
+        }
+        bmp?.recycle()
+
+        val fitsFile = File(outDir, "debug_${label.lowercase()}.fits")
+        val tiffFile = if (savePreviewJpeg) File(outDir, "debug_${label.lowercase()}.tif") else null
+        val tExp = System.currentTimeMillis()
+        val summary = session.finalizeAndExport(
+            outFitsPath = fitsFile.absolutePath,
+            outTiffPath = tiffFile?.absolutePath ?: "",
+            stretchTiff = true,
+        )
+        val expMs = System.currentTimeMillis() - tExp
+        val nativePeakMb = Debug.getNativeHeapAllocatedSize() / (1024.0 * 1024.0)
+        log(
+            "[$label] export=${expMs}ms ok=${summary.success} out=${summary.width}x${summary.height} " +
+                "fits=${fitsFile.length() / (1024 * 1024)}MB " +
+                "tiff=${(tiffFile?.length() ?: 0L) / (1024 * 1024)}MB " +
+                "nativeHeap=${"%.1f".format(nativeBeforeMb)}->${"%.1f".format(nativePeakMb)}MB",
+        )
+        fitsFile.delete()
+        tiffFile?.delete()
     }
 
     private fun writeOut(context: Context, cmd: String, lines: List<String>) {

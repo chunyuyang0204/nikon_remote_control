@@ -10,7 +10,17 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.IOException
+import java.io.OutputStream
 import java.util.concurrent.atomic.AtomicInteger
+
+data class PtpStreamedResponse(
+    val code: Int,
+    val transactionId: Int,
+    val params: LongArray,
+    val streamedBytes: Long,
+) {
+    val isOk: Boolean get() = code == PtpConstants.ResponseCode.OK
+}
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class PtpSession(
@@ -102,6 +112,77 @@ class PtpSession(
             }
 
             response
+        }
+    }
+
+    suspend fun executeToStream(
+        opCode: Int,
+        params: LongArray = longArrayOf(),
+        output: OutputStream,
+        timeoutMs: Int = 30_000,
+    ): PtpStreamedResponse = mutex.withLock {
+        withContext(dispatcher) {
+            val startMs = System.currentTimeMillis()
+            val txId = txCounter.incrementAndGet()
+            val cmdPacket = PtpWriter.buildContainer(
+                type = PtpConstants.ContainerType.COMMAND,
+                code = opCode,
+                transactionId = txId,
+                params = params,
+            )
+            transport.sendContainer(cmdPacket, timeoutMs)
+
+            val first = transport.receiveContainerTo(output, timeoutMs)
+            val streamedBytes: Long
+            val respCode: Int
+            val respTxId: Int
+            val respParams: LongArray
+
+            if (first.type == PtpConstants.ContainerType.DATA) {
+                streamedBytes = first.streamedByteCount
+                val respContainer = parseContainer(transport.receiveContainer(timeoutMs))
+                if (respContainer.type != PtpConstants.ContainerType.RESPONSE) {
+                    throw IOException(
+                        "Unexpected PTP container type=${PtpConstants.formatHex16(respContainer.type)} " +
+                            "after streamed DATA for ${PtpConstants.OpCode.nameOf(opCode)}",
+                    )
+                }
+                respCode = respContainer.code
+                respTxId = respContainer.transactionId
+                respParams = decodeResponseParams(respContainer.payload)
+            } else if (first.type == PtpConstants.ContainerType.RESPONSE) {
+                streamedBytes = 0L
+                respCode = first.code
+                respTxId = first.transactionId
+                respParams = decodeResponseParams(first.payloadBytes)
+            } else {
+                throw IOException(
+                    "Unexpected PTP container type=${PtpConstants.formatHex16(first.type)} " +
+                        "for streamed ${PtpConstants.OpCode.nameOf(opCode)}",
+                )
+            }
+
+            val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+            val isErr = respCode != PtpConstants.ResponseCode.OK &&
+                respCode != PtpConstants.ResponseCode.DEVICE_BUSY
+            val mbps = (streamedBytes / (1024.0 * 1024.0)) / (elapsed / 1000.0)
+            val paramDesc = if (params.isEmpty()) "" else params.joinToString(",", "(", ")") {
+                PtpConstants.formatHex32(it)
+            }
+            emitLog(
+                "PTP",
+                "${PtpConstants.OpCode.nameOf(opCode)}[${PtpConstants.formatHex16(opCode)}]$paramDesc " +
+                    "-> ${PtpConstants.ResponseCode.nameOf(respCode)}[${PtpConstants.formatHex16(respCode)}] " +
+                    "streamed=${streamedBytes}B (${elapsed}ms, ${"%.1f".format(mbps)} MB/s)",
+                isError = isErr,
+            )
+
+            PtpStreamedResponse(
+                code = respCode,
+                transactionId = respTxId,
+                params = respParams,
+                streamedBytes = streamedBytes,
+            )
         }
     }
 
