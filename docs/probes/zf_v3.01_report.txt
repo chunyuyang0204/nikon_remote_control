@@ -1,0 +1,170 @@
+=== Nikon Z PTP Diagnostic Report ===
+Manufacturer : Nikon Corporation
+Model        : Z f
+Version      : V3.01
+Serial       : 00000000000000000000000008033691
+MatchedProf  : nikon_zf (Nikon Zf (EXPEED 7))
+VendorExt    : Microsoft.com/DeviceServices: 1.0 (id=0xFFFFFFFF)
+
+--- Supported Operations (119) ---
+  0x1001  GetDeviceInfo
+  0x1002  OpenSession
+  0x1003  CloseSession
+  0x1004  GetStorageIDs
+  0x1005  Op_0x1005
+  0x1006  Op_0x1006
+  0x1007  GetObjectHandles
+  0x1008  GetObjectInfo
+  0x1009  GetObject
+  0x100A  GetThumb
+  0x100B  Op_0x100B
+  0x100E  InitiateCapture
+  0x100F  Op_0x100F
+  0x1012  Op_0x1012
+  0x1014  GetDevicePropDesc
+  0x1015  GetDevicePropValue
+  0x1016  SetDevicePropValue
+  0x101B  GetPartialObject
+  0x90C0  Nikon_Capture
+  0x90C1  Nikon_AfDrive
+  0x90C2  Nikon_ChangeCameraMode
+  0x90C3  Op_0x90C3
+  0x90C4  Op_0x90C4
+  0x90C7  Nikon_GetEvent
+  0x90C8  Nikon_DeviceReady
+  0x90C9  Op_0x90C9
+  0x90CB  Op_0x90CB
+  0x90CC  Op_0x90CC
+  0x90CD  Op_0x90CD
+  0x90CE  Op_0x90CE
+  0x90CF  Op_0x90CF
+  0x9201  Nikon_StartLiveView
+  0x9202  Nikon_EndLiveView
+  0x9203  Nikon_GetLiveViewImg
+  0x9204  Nikon_MfDrive
+  0x9205  Nikon_ChangeAfArea
+  0x9206  Nikon_AfDriveCancel
+  0x9207  Nikon_InitiateCaptureRecInMedia
+  0x9209  Op_0x9209
+  0x920A  Nikon_StartMovieRecInCard
+  0x920B  Nikon_EndMovieRecInCard
+  0x920C  Nikon_TerminateCapture
+  0x920F  Op_0x920F
+  0x9400  Op_0x9400
+  0x9401  Op_0x9401
+  0x9402  Op_0x9402
+  0x9403  Op_0x9403
+  0x9404  Op_0x9404
+  0x9405  Op_0x9405
+  0x9406  Op_0x9406
+  0x940C  Op_0x940C
+  0x9412  Op_0x9412
+  0x9413  Op_0x9413
+  0x941C  Op_0x941C
+  0x9420  Op_0x9420
+  0x9421  Op_0x9421
+  0x9422  Op_0x9422
+  0x9423  Op_0x9423
+  0x9424  Op_0x9424
+  0x9425  Op_0x9425
+  0x9426  Op_0x9426
+  0x9428  Op_0x9428
+  0x942E  Op_0x942E
+  0x942F  Op_0x942F
+  0x9431  Op_0x9431
+  0x9433  Op_0x9433
+  0x9434  Op_0x9434
+  0x9435  Op_0x9435
+  0x9436  Op_0x9436
+  0x9439  Op_0x9439
+  0x943A  Op_0x943A
+  0x943B  Op_0x943B
+  0x943C  Op_0x943C
+  0x943D  Op_0x943D
+  0x943E  Op_0x943E
+  0x943F  Op_0x943F
+  0x9440  Op_0x9440
+  0x9441  Op_0x9441
+  0x9442  Op_0x9442
+  0x9443  Op_0x9443
+  0x9444  Op_0x9444
+  0x9445  Op_0x9445
+  0x9446  Op_0x9446
+  0x9447  Op_0x9447
+  0x944C  Op_0x944C
+  0x944D  Op_0x944D
+  0x944E  Op_0x944E
+  0x944F  Op_0x944F
+  0x9450  Op_0x9450
+  0x9451  Op_0x9451
+  0x9452  Op_0x9452
+  0x9453  Op_0x9453
+  0x9454  Op_0x9454
+  0x9455  Op_0x9455
+  0x9456  Op_0x9456
+  0x9457  Op_0x9457
+  0x9458  Op_0x9458
+  0x9459  Op_0x9459
+  0x945A  Op_0x945A
+  0x9461  Op_0x9461
+  0x9464  Op_0x9464
+  0x946D  Op_0x946D
+  0x946E  Op_0x946E
+  0x946F  Op_0x946F
+  0x9470  Op_0x9470
+  0x9478  Op_0x9478
+  0x9520  Op_0x9520
+  0x9521  Op_0x9521
+  0x9522  Op_0x9522
+  0x9523  Op_0x9523
+  0x9527  Op_0x9527
+  0x9528  Op_0x9528
+  0x9529  Op_0x9529
+  0x952A  Op_0x952A
+  0x9530  Op_0x9530
+  0x9531  Op_0x9531
+  0x9532  Op_0x9532
+  0x9533  Op_0x9533
+  0x9535  Op_0x9535
+
+--- Standard Properties (21) ---
+  0x5001  BatteryLevel
+  0x5003  Prop_0x5003
+  0x5004  Prop_0x5004
+  0x5005  WhiteBalance
+  0x5007  FNumber
+  0x5008  Prop_0x5008
+  0x500A  Prop_0x500A
+  0x500B  Prop_0x500B
+  0x500C  Prop_0x500C
+  0x500D  ExposureTime
+  0x500E  ExposureProgramMode
+  0x500F  ISO
+  0x5010  ExposureBias
+  0x5011  Prop_0x5011
+  0x5013  Prop_0x5013
+  0x5018  Prop_0x5018
+  0x501E  Prop_0x501E
+  0x501F  Prop_0x501F
+  0xD303  Prop_0xD303
+  0xD406  Prop_0xD406
+  0xD407  Prop_0xD407
+
+--- 0x90CA Vendor Properties (0) ---
+
+--- Key Property Descriptors ---
+  0x5001 (BatteryLevel): type=0x0002 rw=RO cur=100% [raw=100 (0x00000064)] form=Range(min=Numeric(value=1, dataType=2), max=Numeric(value=100, dataType=2), step=Numeric(value=1, dataType=2))
+  0x5005 (WhiteBalance): type=0x0004 rw=RW cur=32790 [raw=32790 (0x00008016)] form=Enum(10): [2, 4, 5, 6, 7, 32784, 32785, 32786, 32787, 32790]
+  0x5007 (FNumber): type=0x0004 rw=RW cur=f/2.8 [raw=280 (0x00000118)] form=Enum(19): [f/2.8, f/3.2, f/3.5, f/4, f/4.5, f/5, f/5.6, f/6.3, f/7.1, f/8, f/9, f/10, f/11, f/13, f/14, f/16, f/18, f/20, f/22]
+  0x500D (ExposureTime): type=0x0006 rw=RO cur=1/100s [raw=100 (0x00000064)] form=Enum(1): [1/100s]
+  0x500E (ExposureProgramMode): type=0x0004 rw=RO cur=A [raw=3 (0x00000003)] form=Enum(5): [M, P, A, S, AUTO]
+  0x500F (ISO): type=0x0004 rw=RW cur=ISO 500 [raw=500 (0x000001F4)] form=Enum(31): [ISO 50, ISO 64, ISO 80, ISO 100, ISO 125, ISO 160, ISO 200, ISO 250, ISO 320, ISO 400, ISO 500, ISO 640, ISO 800, ISO 1000, ISO 1250, ISO 1600, ISO 2000, ISO 2500, ISO 3200, ISO 4000, ISO 5000, ISO 6400, ISO 8000, ISO 10000, ISO 12800, ISO 16000, ISO 20000, ISO 25600, ISO 32000, ISO 40000, ISO 51200]
+  0x5010 (ExposureBias): type=0x0003 rw=RW cur=0.0 EV [raw=0 (0x00000000)] form=Enum(31): [-5.0 EV, -4.7 EV, -4.3 EV, -4.0 EV, -3.7 EV, -3.3 EV, -3.0 EV, -2.7 EV, -2.3 EV, -2.0 EV, -1.7 EV, -1.3 EV, -1.0 EV, -0.7 EV, -0.3 EV, 0.0 EV, +0.3 EV, +0.7 EV, +1.0 EV, +1.3 EV, +1.7 EV, +2.0 EV, +2.3 EV, +2.7 EV, +3.0 EV, +3.3 EV, +3.7 EV, +4.0 EV, +4.3 EV, +4.7 EV, +5.0 EV]
+  0xD054 (AutoISO): type=0x0002 rw=RW cur=1 [raw=1 (0x00000001)] form=Range(min=Numeric(value=0, dataType=2), max=Numeric(value=1, dataType=2), step=Numeric(value=1, dataType=2))
+  0xD100 (Nikon_ShutterSpeed): type=0x0006 rw=RO cur=1/100s [raw=65636 (0x00010064)] form=Enum(1): [1/100s]
+  0xD1A2 (Nikon_MovieFNumber): type=0x0002 rw=RO cur=f/0 [raw=0 (0x00000000)] form=Range(min=Numeric(value=0, dataType=2), max=Numeric(value=1, dataType=2), step=Numeric(value=1, dataType=2))
+  0xD1A4 (Nikon_MovieISO): type=0x0006 rw=RO cur=ISO 0 [raw=0 (0x00000000)] form=None
+  0xD1A6 (Nikon_LiveViewSelector): type=0x0002 rw=RO cur=0 [raw=0 (0x00000000)] form=Enum(2): [0, 1]
+  0xD1A8 (Nikon_MovieShutterSpeed): type=0x0006 rw=RO cur=1/30s [raw=65566 (0x0001001E)] form=Enum(1): [1/30s]
+  0xD1F0 (Nikon_ApplicationMode): <unavailable>
+  0xD1F1 (Nikon_RecordingMedia): type=0x0006 rw=RO cur=3067 [raw=3067 (0x00000BFB)] form=Range(min=Numeric(value=0, dataType=6), max=Numeric(value=4294967295, dataType=6), step=Numeric(value=1, dataType=6))
