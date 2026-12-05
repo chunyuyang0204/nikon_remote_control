@@ -1,0 +1,416 @@
+package com.nikonremote.ptp
+
+import com.nikonremote.shared.model.CameraPropertyId
+import com.nikonremote.shared.model.ExposureMode
+import com.nikonremote.shared.model.PropertyOption
+import com.nikonremote.shared.model.PropertyState
+import kotlinx.coroutines.delay
+import java.io.IOException
+
+data class NikonSessionSnapshot(
+    val deviceInfo: PtpDeviceInfo,
+    val vendorPropCodes: IntArray,
+    val allPropCodes: IntArray,
+    val quirkProfile: NikonQuirkProfile,
+)
+
+data class CaptureResult(
+    val response: PtpResponse,
+    val objectHandle: Long? = null,
+)
+
+data class CoreExposureSnapshot(
+    val exposureMode: ExposureMode,
+    val batteryPercent: Int?,
+    val properties: Map<CameraPropertyId, PropertyState>,
+    val applicationMode: Int?,
+    val liveViewSelector: Int?,
+)
+
+class NikonZDriver(
+    val session: PtpSession,
+) {
+    var snapshot: NikonSessionSnapshot? = null
+        private set
+
+    private val propDescCache = LinkedHashMap<Int, PtpDevicePropDesc>()
+
+    suspend fun openAndInspect(): NikonSessionSnapshot {
+        val openResp = session.execute(PtpConstants.OpCode.OPEN_SESSION, longArrayOf(1L))
+        if (!openResp.isOk && openResp.code != PtpConstants.ResponseCode.SESSION_ALREADY_OPEN) {
+            throw IOException(
+                "OpenSession failed: ${PtpConstants.ResponseCode.nameOf(openResp.code)} " +
+                    "(${PtpConstants.formatHex16(openResp.code)})",
+            )
+        }
+
+        val infoResp = session.execute(PtpConstants.OpCode.GET_DEVICE_INFO)
+        if (!infoResp.isOk || infoResp.data == null) {
+            throw IOException("GetDeviceInfo failed: ${PtpConstants.ResponseCode.nameOf(infoResp.code)}")
+        }
+        val deviceInfo = PtpDeviceInfo.parse(infoResp.data)
+
+        val vendorProps = if (deviceInfo.supportsOperation(PtpConstants.OpCode.NIKON_GET_VENDOR_PROP_CODES)) {
+            val vResp = session.execute(PtpConstants.OpCode.NIKON_GET_VENDOR_PROP_CODES)
+            if (vResp.isOk && vResp.data != null) {
+                PtpReader(vResp.data).readUint16Array()
+            } else {
+                IntArray(0)
+            }
+        } else {
+            IntArray(0)
+        }
+
+        val merged = (deviceInfo.devicePropertiesSupported.toList() + vendorProps.toList())
+            .distinct()
+            .sorted()
+            .toIntArray()
+
+        val profile = NikonQuirkProfile.matchModel(deviceInfo.model)
+        val snap = NikonSessionSnapshot(
+            deviceInfo = deviceInfo,
+            vendorPropCodes = vendorProps,
+            allPropCodes = merged,
+            quirkProfile = profile,
+        )
+        snapshot = snap
+        session.emitLog(
+            "Driver",
+            "Connected ${deviceInfo.manufacturer} ${deviceInfo.model} (FW=${deviceInfo.deviceVersion}, " +
+                "profile=${profile.id}, ops=${deviceInfo.operationsSupported.size}, " +
+                "stdProps=${deviceInfo.devicePropertiesSupported.size}, vendorProps=${vendorProps.size})",
+        )
+        return snap
+    }
+
+    suspend fun getDevicePropDesc(propCode: Int, cacheResult: Boolean = true): PtpDevicePropDesc? {
+        val resp = session.execute(PtpConstants.OpCode.GET_DEVICE_PROP_DESC, longArrayOf(propCode.toLong()))
+        if (!resp.isOk || resp.data == null) {
+            return null
+        }
+        val desc = PtpDevicePropDesc.parse(resp.data)
+        if (cacheResult) {
+            propDescCache[propCode] = desc
+        }
+        return desc
+    }
+
+    suspend fun setDevicePropValue(
+        propCode: Int,
+        dataType: Int,
+        rawValue: Long,
+        refreshCache: Boolean = false,
+    ): PtpResponse {
+        val writer = PtpWriter(16)
+        writer.writeValue(dataType, rawValue)
+        val resp = session.execute(
+            opCode = PtpConstants.OpCode.SET_DEVICE_PROP_VALUE,
+            params = longArrayOf(propCode.toLong()),
+            dataOut = writer.toByteArray(),
+        )
+        if (resp.isOk && refreshCache) {
+            getDevicePropDesc(propCode)
+        }
+        return resp
+    }
+
+    suspend fun refreshProperty(propertyId: CameraPropertyId): PropertyState? {
+        val profile = snapshot?.quirkProfile ?: NikonQuirkProfile.GenericZ
+        val code = resolvePropCodeFor(propertyId) ?: return null
+        val desc = getDevicePropDesc(code) ?: return null
+        return toPropertyState(propertyId, desc, profile)
+    }
+
+    suspend fun setProperty(propertyId: CameraPropertyId, rawValue: Long): PtpResponse {
+        val propCode = resolvePropCodeFor(propertyId)
+            ?: throw IOException("No supported PTP property code for $propertyId")
+        val desc = propDescCache[propCode] ?: getDevicePropDesc(propCode)
+            ?: throw IOException("Property ${PtpConstants.formatHex16(propCode)} descriptor unavailable")
+        return setDevicePropValue(propCode, desc.dataType, rawValue)
+    }
+
+    suspend fun readCoreExposureState(): CoreExposureSnapshot {
+        val profile = snapshot?.quirkProfile ?: NikonQuirkProfile.GenericZ
+
+        val modeDesc = getDevicePropDesc(PtpConstants.PropCode.EXPOSURE_PROGRAM_MODE)
+        val exposureMode = (modeDesc?.currentValue as? PtpPropValue.Numeric)
+            ?.let { NikonFormatters.formatExposureMode(it.value) }
+            ?: ExposureMode.UNKNOWN
+
+        val batteryDesc = getDevicePropDesc(PtpConstants.PropCode.BATTERY_LEVEL)
+        val battery = (batteryDesc?.currentValue as? PtpPropValue.Numeric)?.value?.toInt()
+
+        val appModeDesc = getDevicePropDesc(PtpConstants.PropCode.NIKON_APPLICATION_MODE)
+        val appMode = (appModeDesc?.currentValue as? PtpPropValue.Numeric)?.value?.toInt()
+
+        val lvSelectorDesc = getDevicePropDesc(PtpConstants.PropCode.NIKON_LIVE_VIEW_SELECTOR)
+        val lvSelector = (lvSelectorDesc?.currentValue as? PtpPropValue.Numeric)?.value?.toInt()
+
+        val props = LinkedHashMap<CameraPropertyId, PropertyState>()
+        for (propId in CameraPropertyId.entries) {
+            val code = resolvePropCodeFor(propId)
+            val desc = if (code != null) getDevicePropDesc(code) else null
+            props[propId] = if (desc == null) {
+                PropertyState(
+                    propertyId = propId,
+                    currentRawValue = null,
+                    currentLabel = "--",
+                    isWritable = false,
+                    readOnlyReason = "相机未暴露该属性",
+                )
+            } else {
+                toPropertyState(propId, desc, profile)
+            }
+        }
+
+        return CoreExposureSnapshot(
+            exposureMode = exposureMode,
+            batteryPercent = battery,
+            properties = props,
+            applicationMode = appMode,
+            liveViewSelector = lvSelector,
+        )
+    }
+
+    suspend fun pollEvents(quietLog: Boolean = true): List<PtpEvent> {
+        val resp = session.execute(PtpConstants.OpCode.NIKON_GET_EVENT, quietLog = quietLog)
+        if (!resp.isOk || resp.data == null) return emptyList()
+        return PtpEvent.parseNikonEvents(resp.data)
+    }
+
+    suspend fun waitDeviceReady(maxAttempts: Int = 40, delayMs: Long = 100L): PtpResponse {
+        var lastResp = session.execute(PtpConstants.OpCode.NIKON_DEVICE_READY, quietLog = true)
+        var attempts = 1
+        while (lastResp.code == PtpConstants.ResponseCode.DEVICE_BUSY && attempts < maxAttempts) {
+            delay(delayMs)
+            lastResp = session.execute(PtpConstants.OpCode.NIKON_DEVICE_READY, quietLog = true)
+            attempts++
+        }
+        return lastResp
+    }
+
+    suspend fun afDrive(): PtpResponse {
+        val resp = session.execute(PtpConstants.OpCode.NIKON_AF_DRIVE)
+        if (resp.isOk) {
+            waitDeviceReady()
+        }
+        return resp
+    }
+
+    suspend fun captureToCard(withAf: Boolean, fetchObjectHandle: Boolean = true): CaptureResult {
+        val afParam = if (withAf) 0xFFFFFFFEL else 0xFFFFFFFFL
+        val resp = session.execute(
+            opCode = PtpConstants.OpCode.NIKON_INITIATE_CAPTURE_REC_IN_MEDIA,
+            params = longArrayOf(afParam, 0L),
+            timeoutMs = 10_000,
+        )
+        if (!resp.isOk) {
+            return CaptureResult(resp, null)
+        }
+        waitDeviceReady(maxAttempts = 80, delayMs = 100L)
+
+        var objectHandle: Long? = null
+        if (fetchObjectHandle) {
+            for (i in 0 until 20) {
+                val events = pollEvents(quietLog = true)
+                val added = events.firstOrNull { it.code == PtpConstants.EventCode.OBJECT_ADDED }
+                if (added != null) {
+                    objectHandle = added.param
+                    session.emitLog("Event", "ObjectAdded handle=${PtpConstants.formatHex32(added.param)}")
+                    break
+                }
+                delay(120L)
+            }
+        }
+        return CaptureResult(resp, objectHandle)
+    }
+
+    suspend fun getThumb(objectHandle: Long): ByteArray? {
+        val resp = session.execute(
+            opCode = PtpConstants.OpCode.GET_THUMB,
+            params = longArrayOf(objectHandle),
+            timeoutMs = 10_000,
+        )
+        return if (resp.isOk) resp.data else null
+    }
+
+    suspend fun startBulb(): PtpResponse {
+        return session.execute(
+            opCode = PtpConstants.OpCode.NIKON_INITIATE_CAPTURE_REC_IN_MEDIA,
+            params = longArrayOf(0xFFFFFFFFL, 0L),
+            timeoutMs = 10_000,
+        )
+    }
+
+    suspend fun stopBulb(): PtpResponse {
+        val resp = session.execute(
+            opCode = PtpConstants.OpCode.NIKON_TERMINATE_CAPTURE,
+            params = longArrayOf(0L, 0L),
+            timeoutMs = 10_000,
+        )
+        if (resp.isOk) {
+            waitDeviceReady(maxAttempts = 60, delayMs = 100L)
+        }
+        return resp
+    }
+
+    suspend fun startLiveView(): PtpResponse {
+        val resp = session.execute(PtpConstants.OpCode.NIKON_START_LIVE_VIEW)
+        if (resp.isOk) waitDeviceReady()
+        return resp
+    }
+
+    suspend fun endLiveView(): PtpResponse =
+        session.execute(PtpConstants.OpCode.NIKON_END_LIVE_VIEW)
+
+    suspend fun setApplicationMode(mode: Int): PtpResponse =
+        setDevicePropValue(PtpConstants.PropCode.NIKON_APPLICATION_MODE, PtpConstants.DataType.UINT8, mode.toLong())
+
+    suspend fun startMovieRec(): PtpResponse =
+        session.execute(PtpConstants.OpCode.NIKON_START_MOVIE_REC_IN_CARD)
+
+    suspend fun stopMovieRec(): PtpResponse {
+        val resp = session.execute(PtpConstants.OpCode.NIKON_END_MOVIE_REC_IN_CARD)
+        if (resp.isOk) waitDeviceReady()
+        return resp
+    }
+
+    suspend fun setHostMode(enabled: Boolean): PtpResponse {
+        val modeParam = if (enabled) 1L else 0L
+        return session.execute(PtpConstants.OpCode.NIKON_CHANGE_CAMERA_MODE, longArrayOf(modeParam))
+    }
+
+    suspend fun buildDiagnosticReport(): String {
+        val snap = snapshot ?: openAndInspect()
+        val info = snap.deviceInfo
+        val sb = StringBuilder()
+        sb.appendLine("=== Nikon Z PTP Diagnostic Report ===")
+        sb.appendLine("Manufacturer : ${info.manufacturer}")
+        sb.appendLine("Model        : ${info.model}")
+        sb.appendLine("Version      : ${info.deviceVersion}")
+        sb.appendLine("Serial       : ${info.serialNumber}")
+        sb.appendLine("MatchedProf  : ${snap.quirkProfile.id} (${snap.quirkProfile.displayName})")
+        sb.appendLine("VendorExt    : ${info.vendorExtensionDesc} (id=${PtpConstants.formatHex32(info.vendorExtensionId)})")
+        sb.appendLine()
+        sb.appendLine("--- Supported Operations (${info.operationsSupported.size}) ---")
+        info.operationsSupported.forEach { op ->
+            sb.appendLine("  ${PtpConstants.formatHex16(op)}  ${PtpConstants.OpCode.nameOf(op)}")
+        }
+        sb.appendLine()
+        sb.appendLine("--- Standard Properties (${info.devicePropertiesSupported.size}) ---")
+        info.devicePropertiesSupported.forEach { prop ->
+            sb.appendLine("  ${PtpConstants.formatHex16(prop)}  ${PtpConstants.PropCode.nameOf(prop)}")
+        }
+        sb.appendLine()
+        sb.appendLine("--- 0x90CA Vendor Properties (${snap.vendorPropCodes.size}) ---")
+        snap.vendorPropCodes.forEach { prop ->
+            sb.appendLine("  ${PtpConstants.formatHex16(prop)}  ${PtpConstants.PropCode.nameOf(prop)}")
+        }
+        sb.appendLine()
+        sb.appendLine("--- Key Property Descriptors ---")
+        val dynamicLiveViewAndSystemProps = snap.allPropCodes.filter {
+            it in 0xD1A0..0xD1AF || it in 0xD1F0..0xD1FF
+        }
+        val keyProps = (
+            listOf(
+                PtpConstants.PropCode.BATTERY_LEVEL,
+                PtpConstants.PropCode.WHITE_BALANCE,
+                PtpConstants.PropCode.F_NUMBER,
+                PtpConstants.PropCode.EXPOSURE_TIME,
+                PtpConstants.PropCode.EXPOSURE_PROGRAM_MODE,
+                PtpConstants.PropCode.EXPOSURE_INDEX_ISO,
+                PtpConstants.PropCode.EXPOSURE_BIAS_COMPENSATION,
+                PtpConstants.PropCode.AUTO_ISO,
+                PtpConstants.PropCode.NIKON_SHUTTER_SPEED,
+            ) + dynamicLiveViewAndSystemProps
+        ).distinct()
+        for (prop in keyProps) {
+            val desc = try {
+                getDevicePropDesc(prop, cacheResult = true)
+            } catch (t: Throwable) {
+                sb.appendLine("  ${PtpConstants.formatHex16(prop)} (${PtpConstants.PropCode.nameOf(prop)}): <parse error: ${t.message}>")
+                continue
+            }
+            if (desc == null) {
+                sb.appendLine("  ${PtpConstants.formatHex16(prop)} (${PtpConstants.PropCode.nameOf(prop)}): <unavailable>")
+            } else {
+                val curFormatted = NikonFormatters.formatPropValue(prop, desc.currentValue)
+                val rawStr = when (val v = desc.currentValue) {
+                    is PtpPropValue.Numeric -> "${v.value} (${PtpConstants.formatHex32(v.value)})"
+                    is PtpPropValue.Text -> "\"${v.value}\""
+                }
+                val formDesc = when (val f = desc.form) {
+                    is PtpPropForm.None -> "None"
+                    is PtpPropForm.Range -> "Range(min=${f.min}, max=${f.max}, step=${f.step})"
+                    is PtpPropForm.Enum -> {
+                        val preview = f.values.joinToString(", ") { NikonFormatters.formatPropValue(prop, it) }
+                        "Enum(${f.values.size}): [$preview]"
+                    }
+                }
+                sb.appendLine(
+                    "  ${PtpConstants.formatHex16(prop)} (${PtpConstants.PropCode.nameOf(prop)}): " +
+                        "type=${PtpConstants.formatHex16(desc.dataType)} " +
+                        "rw=${if (desc.isWritable) "RW" else "RO"} " +
+                        "cur=$curFormatted [raw=$rawStr] " +
+                        "form=$formDesc",
+                )
+            }
+        }
+        return sb.toString()
+    }
+
+    suspend fun close() {
+        try {
+            if (snapshot != null) {
+                session.execute(PtpConstants.OpCode.CLOSE_SESSION, timeoutMs = 1500)
+            }
+        } catch (_: Throwable) {
+        } finally {
+            session.close()
+        }
+    }
+
+    private fun resolvePropCodeFor(propertyId: CameraPropertyId): Int? {
+        val snap = snapshot
+        return when (propertyId) {
+            CameraPropertyId.F_NUMBER -> PtpConstants.PropCode.F_NUMBER
+            CameraPropertyId.SHUTTER_SPEED -> {
+                if (snap == null || snap.allPropCodes.contains(PtpConstants.PropCode.NIKON_SHUTTER_SPEED)) {
+                    PtpConstants.PropCode.NIKON_SHUTTER_SPEED
+                } else {
+                    PtpConstants.PropCode.EXPOSURE_TIME
+                }
+            }
+            CameraPropertyId.ISO -> PtpConstants.PropCode.EXPOSURE_INDEX_ISO
+            CameraPropertyId.EV_BIAS -> PtpConstants.PropCode.EXPOSURE_BIAS_COMPENSATION
+        }
+    }
+
+    private fun toPropertyState(
+        propertyId: CameraPropertyId,
+        desc: PtpDevicePropDesc,
+        profile: NikonQuirkProfile,
+    ): PropertyState {
+        val currentNumeric = (desc.currentValue as? PtpPropValue.Numeric)?.value
+        val currentLabel = NikonFormatters.formatPropValue(desc.propertyCode, desc.currentValue)
+        val options = when (val form = desc.form) {
+            is PtpPropForm.Enum -> form.values.mapNotNull { value ->
+                (value as? PtpPropValue.Numeric)?.let {
+                    PropertyOption(
+                        rawValue = it.value,
+                        label = NikonFormatters.formatPropValue(desc.propertyCode, it),
+                    )
+                }
+            }
+            else -> emptyList()
+        }
+        return PropertyState(
+            propertyId = propertyId,
+            currentRawValue = currentNumeric,
+            currentLabel = currentLabel,
+            isWritable = desc.isWritable,
+            readOnlyReason = if (desc.isWritable) null else profile.readOnlyHint(propertyId),
+            options = options,
+        )
+    }
+}
