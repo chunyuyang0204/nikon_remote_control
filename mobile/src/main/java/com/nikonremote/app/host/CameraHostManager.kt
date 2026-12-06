@@ -15,6 +15,7 @@ import android.util.Log
 import androidx.core.content.ContextCompat
 import com.nikonremote.app.ProbeUiState
 import com.nikonremote.app.UsbDeviceSummary
+import com.nikonremote.app.astro.AstroStackController
 import com.nikonremote.app.focus.FocusStackController
 import com.nikonremote.app.wear.ConnectedWatchNode
 import com.nikonremote.app.wear.WearDataPublisher
@@ -34,10 +35,12 @@ import com.nikonremote.shared.model.ExposureMode
 import com.nikonremote.shared.model.PropertyState
 import com.nikonremote.shared.model.RemoteCommand
 import com.nikonremote.shared.model.ThumbMetadata
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -48,7 +51,9 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -111,6 +116,34 @@ class CameraHostManager private constructor(context: Context) {
             appendLog(tag, msg, isError)
         },
     )
+
+    val astroController: AstroStackController = AstroStackController(
+        appContext = appContext,
+        hostScope = hostScope,
+        withDriverLock = { block ->
+            val d = driver
+            if (d == null) {
+                false
+            } else {
+                driverActionMutex.withLock {
+                    block(d)
+                }
+                true
+            }
+        },
+        isCameraBusy = {
+            val s = _uiState.value
+            s.bulbActive || s.movieRecording || s.intervalActive || focusController.isHoldingCamera()
+        },
+        appendLog = { tag, msg, isError ->
+            appendLog(tag, msg, isError)
+        },
+    )
+
+    // Debounced property writes: the latest pending job per property, plus the last camera-confirmed
+    // value so a rejected write can roll back even if the camera can't be re-read.
+    private val propertyWriteJobs = HashMap<CameraPropertyId, Job>()
+    private val confirmedPropertyBeforeEdit = HashMap<CameraPropertyId, PropertyState>()
 
     private val timeFormat = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
 
@@ -264,7 +297,7 @@ class CameraHostManager private constructor(context: Context) {
         if (driver != null && _uiState.value.connectionState == CameraConnectionState.CONNECTED) {
             return@withLock true
         }
-        disconnectInternal()
+        disconnectInternal(keepInterval = true)
         _uiState.update {
             it.copy(
                 connectionState = CameraConnectionState.CONNECTING,
@@ -304,6 +337,7 @@ class CameraHostManager private constructor(context: Context) {
                     batteryPercent = exposure.batteryPercent,
                     exposureMode = exposure.exposureMode,
                     properties = exposure.properties,
+                    pendingProperties = emptySet(),
                     applicationMode = exposure.applicationMode,
                     liveViewSelector = exposure.liveViewSelector,
                     busyAction = false,
@@ -319,8 +353,10 @@ class CameraHostManager private constructor(context: Context) {
         } catch (t: Throwable) {
             Log.e(TAG, "Connect failed", t)
             appendLog("Error", "Connect failed: ${t.message}", isError = true)
-            disconnectInternal()
-            CameraHostService.stop(appContext)
+            disconnectInternal(keepInterval = true)
+            if (!_uiState.value.intervalActive) {
+                CameraHostService.stop(appContext)
+            }
             _uiState.update {
                 it.copy(
                     connectionState = CameraConnectionState.ERROR,
@@ -341,7 +377,23 @@ class CameraHostManager private constructor(context: Context) {
 
     private suspend fun disconnectSuspend(userInitiated: Boolean) {
         connectMutex.withLock {
-            disconnectInternal()
+            // An unplanned drop keeps the interval job alive: it waits for the camera to come back
+            // (see awaitIntervalReconnect) instead of losing the whole sequence.
+            val keepInterval = !userInitiated && _uiState.value.intervalActive
+            disconnectInternal(keepInterval = keepInterval)
+            if (keepInterval) {
+                _uiState.update {
+                    it.copy(
+                        connectionState = CameraConnectionState.DISCONNECTED,
+                        properties = emptyMap(),
+                        pendingProperties = emptySet(),
+                        busyAction = false,
+                        statusBanner = "USB 连接已断开，间隔摄影暂停，正在等待相机重新连接…",
+                    )
+                }
+                publishStateToWatch()
+                return@withLock
+            }
             CameraHostService.stop(appContext)
             _uiState.update {
                 it.copy(
@@ -351,6 +403,7 @@ class CameraHostManager private constructor(context: Context) {
                     batteryPercent = null,
                     exposureMode = ExposureMode.UNKNOWN,
                     properties = emptyMap(),
+                    pendingProperties = emptySet(),
                     applicationMode = null,
                     liveViewSelector = null,
                     hostModeActive = false,
@@ -366,6 +419,9 @@ class CameraHostManager private constructor(context: Context) {
                     intervalTotalShots = 0,
                     intervalSeconds = 0,
                     intervalNextShotEpochMs = null,
+                    intervalReconnecting = false,
+                    intervalReconnectDeadlineMs = null,
+                    intervalAstroLive = false,
                     busyAction = false,
                     statusBanner = if (userInitiated) "已断开相机连接。" else "USB 连接已断开（可能线缆松动或供电冲突）。",
                 )
@@ -375,21 +431,30 @@ class CameraHostManager private constructor(context: Context) {
         }
     }
 
-    private suspend fun disconnectInternal() {
+    private suspend fun disconnectInternal(keepInterval: Boolean) {
         focusController.onCameraDisconnected()
         eventPollingJob?.cancel()
         eventPollingJob = null
         bulbJob?.cancel()
         bulbJob = null
-        intervalJob?.cancel()
-        intervalJob = null
+        if (!keepInterval) {
+            intervalJob?.cancel()
+            intervalJob = null
+        }
+        synchronized(propertyWriteJobs) {
+            propertyWriteJobs.values.forEach { it.cancel() }
+            propertyWriteJobs.clear()
+            confirmedPropertyBeforeEdit.clear()
+        }
         movieTimerJob?.cancel()
         movieTimerJob = null
         bulbChangedShutterRaw = null
         bulbUsesNativeFlag = false
         movieChangedAppModeFrom = null
         movieStartedLiveView = false
-        releaseWakeLock()
+        if (!keepInterval) {
+            releaseWakeLock()
+        }
         val d = driver
         driver = null
         try {
@@ -429,7 +494,7 @@ class CameraHostManager private constructor(context: Context) {
             it.copy(
                 batteryPercent = exposure.batteryPercent,
                 exposureMode = exposure.exposureMode,
-                properties = exposure.properties,
+                properties = it.withPendingKept(exposure.properties),
                 applicationMode = exposure.applicationMode,
                 liveViewSelector = exposure.liveViewSelector,
             )
@@ -438,18 +503,85 @@ class CameraHostManager private constructor(context: Context) {
         CommandOutcome(true, "已刷新相机状态", PtpConstants.ResponseCode.OK)
     }
 
+    /**
+     * Steps a property by [delta] enum positions. The UI moves immediately; the camera write is
+     * debounced so a burst of steps sends only the final value.
+     */
     fun stepProperty(propertyId: CameraPropertyId, delta: Int) {
-        hostScope.launch {
-            val prop = _uiState.value.properties[propertyId] ?: return@launch
-            if (prop.options.isEmpty()) {
-                appendLog("Prop", "${propertyId.name} has no enum options to step", isError = true)
-                return@launch
-            }
-            val currentIdx = prop.options.indexOfFirst { it.rawValue == prop.currentRawValue }
-            val targetIdx = if (currentIdx < 0) 0 else (currentIdx + delta).coerceIn(0, prop.options.lastIndex)
-            val target = prop.options[targetIdx]
-            setPropertyValueSuspend(propertyId, target.rawValue)
+        val prop = _uiState.value.properties[propertyId] ?: return
+        if (prop.options.isEmpty()) {
+            appendLog("Prop", "${propertyId.name} has no enum options to step", isError = true)
+            return
         }
+        val currentIdx = prop.options.indexOfFirst { it.rawValue == prop.currentRawValue }
+        val targetIdx = if (currentIdx < 0) 0 else (currentIdx + delta).coerceIn(0, prop.options.lastIndex)
+        setPropertyDebounced(propertyId, prop.options[targetIdx].rawValue)
+    }
+
+    fun setPropertyDebounced(propertyId: CameraPropertyId, rawValue: Long) {
+        val prop = _uiState.value.properties[propertyId] ?: return
+        val option = prop.options.firstOrNull { it.rawValue == rawValue } ?: return
+        if (!prop.isWritable) return
+
+        synchronized(propertyWriteJobs) {
+            if (propertyId !in confirmedPropertyBeforeEdit) {
+                confirmedPropertyBeforeEdit[propertyId] = prop
+            }
+            propertyWriteJobs.remove(propertyId)?.cancel()
+        }
+        _uiState.update { s ->
+            val current = s.properties[propertyId] ?: return@update s
+            s.copy(
+                properties = s.properties + (propertyId to current.copy(currentRawValue = rawValue, currentLabel = option.label)),
+                pendingProperties = s.pendingProperties + propertyId,
+            )
+        }
+
+        val job = hostScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            delay(PROPERTY_WRITE_DEBOUNCE_MS)
+            // Once the write starts it must finish: cancelling mid-transaction would desync the PTP session.
+            val outcome = withContext(NonCancellable) { setPropertyValueSuspend(propertyId, rawValue) }
+            val thisJob = coroutineContext[Job]
+            val before = synchronized(propertyWriteJobs) {
+                if (propertyWriteJobs[propertyId] !== thisJob) return@launch
+                propertyWriteJobs.remove(propertyId)
+                confirmedPropertyBeforeEdit.remove(propertyId)
+            }
+            _uiState.update { s ->
+                val shown = s.properties[propertyId]
+                val rollback = !outcome.success && before != null && shown?.currentRawValue == rawValue
+                s.copy(
+                    properties = if (rollback) s.properties + (propertyId to before!!) else s.properties,
+                    pendingProperties = s.pendingProperties - propertyId,
+                )
+            }
+            publishStateToWatch()
+        }
+        synchronized(propertyWriteJobs) {
+            propertyWriteJobs[propertyId] = job
+        }
+        job.start()
+    }
+
+    /**
+     * Applies a value read back from the camera after writing [writtenRaw], unless the user has
+     * already stepped further and a newer debounced write is pending.
+     */
+    private fun ProbeUiState.withCameraValue(
+        propertyId: CameraPropertyId,
+        writtenRaw: Long,
+        fromCamera: PropertyState,
+    ): Map<CameraPropertyId, PropertyState> {
+        val supersededByNewerEdit = propertyId in pendingProperties &&
+            properties[propertyId]?.currentRawValue != writtenRaw
+        return if (supersededByNewerEdit) properties else properties + (propertyId to fromCamera)
+    }
+
+    /** Keeps optimistic values for properties whose debounced write hasn't landed yet. */
+    private fun ProbeUiState.withPendingKept(fresh: Map<CameraPropertyId, PropertyState>): Map<CameraPropertyId, PropertyState> {
+        if (pendingProperties.isEmpty()) return fresh
+        val kept = pendingProperties.mapNotNull { id -> properties[id]?.let { id to it } }
+        return fresh + kept
     }
 
     private suspend fun setPropertyValueSuspend(propertyId: CameraPropertyId, rawValue: Long): CommandOutcome =
@@ -472,7 +604,7 @@ class CameraHostManager private constructor(context: Context) {
                 val msg = "设置 ${propertyDisplayName(propertyId)}($targetLabel) 失败: $hint"
                 _uiState.update { it.copy(statusBanner = msg) }
                 d.refreshProperty(propertyId)?.let { refreshed ->
-                    _uiState.update { s -> s.copy(properties = s.properties + (propertyId to refreshed)) }
+                    _uiState.update { s -> s.copy(properties = s.withCameraValue(propertyId, rawValue, refreshed)) }
                 }
                 publishStateToWatch()
                 CommandOutcome(false, msg, resp.code)
@@ -481,7 +613,7 @@ class CameraHostManager private constructor(context: Context) {
                 if (refreshed != null) {
                     _uiState.update { state ->
                         state.copy(
-                            properties = state.properties + (propertyId to refreshed),
+                            properties = state.withCameraValue(propertyId, rawValue, refreshed),
                             statusBanner = "${propertyDisplayName(propertyId)} 已设为 ${refreshed.currentLabel}",
                         )
                     }
@@ -910,8 +1042,9 @@ class CameraHostManager private constructor(context: Context) {
         totalShots: Int,
         delaySeconds: Int = 0,
         afBeforeShot: Boolean = false,
+        astroLive: Boolean = false,
     ) {
-        hostScope.launch { startIntervalSuspend(intervalSeconds, totalShots, delaySeconds, afBeforeShot) }
+        hostScope.launch { startIntervalSuspend(intervalSeconds, totalShots, delaySeconds, afBeforeShot, astroLive) }
     }
 
     private suspend fun startIntervalSuspend(
@@ -919,15 +1052,22 @@ class CameraHostManager private constructor(context: Context) {
         totalShots: Int,
         delaySeconds: Int,
         afBeforeShot: Boolean,
+        astroLive: Boolean = false,
     ): CommandOutcome {
-        val d = driver ?: return CommandOutcome(false, "未连接相机")
+        if (driver == null) return CommandOutcome(false, "未连接相机")
         val state = _uiState.value
         if (state.intervalActive) return CommandOutcome(false, "间隔摄影已在运行中")
         if (state.bulbActive || state.movieRecording) return CommandOutcome(false, "请先停止当前 B 门或录像")
+        if (focusController.isFocusStackRunning()) return CommandOutcome(false, "请先停止景深合成")
 
         val safeIntervalSec = intervalSeconds.coerceAtLeast(1)
         val safeTotal = totalShots.coerceAtLeast(0)
         val safeDelay = delaySeconds.coerceAtLeast(0)
+        val totalLabel = if (safeTotal == 0) "∞" else "$safeTotal"
+
+        if (astroLive) {
+            astroController.beginLiveSession()
+        }
 
         intervalJob?.cancel()
         updateWakeLockState(active = true)
@@ -939,38 +1079,53 @@ class CameraHostManager private constructor(context: Context) {
                 intervalTotalShots = safeTotal,
                 intervalSeconds = safeIntervalSec,
                 intervalNextShotEpochMs = firstShotEpoch,
-                statusBanner = "间隔摄影托管启动: 每 ${safeIntervalSec}s 一张，共 ${if (safeTotal == 0) "无限" else "$safeTotal"} 张",
+                intervalReconnecting = false,
+                intervalReconnectDeadlineMs = null,
+                intervalAstroLive = astroLive,
+                statusBanner = "间隔摄影托管启动: 每 ${safeIntervalSec}s 一张，共 ${if (safeTotal == 0) "无限" else "$safeTotal"} 张" +
+                    if (astroLive) "，边拍边叠加" else "",
             )
         }
         publishStateToWatch()
 
         intervalJob = hostScope.launch {
             var completed = 0
+            var endReason: String? = null
             try {
                 if (safeDelay > 0) {
                     delay(safeDelay * 1000L)
                 }
                 while (isActive && (safeTotal == 0 || completed < safeTotal)) {
-                    val shotStart = System.currentTimeMillis()
-                    val cap = driverActionMutex.withLock {
-                        d.captureToCard(withAf = afBeforeShot, fetchObjectHandle = _uiState.value.autoFetchThumb)
+                    val d = currentConnectedDriver() ?: awaitIntervalReconnect()
+                    if (d == null) {
+                        endReason = "相机 ${INTERVAL_RECONNECT_WINDOW_MS / 1000} 秒内未重新连接，间隔摄影已结束（已拍 $completed 张）"
+                        break
                     }
-                    if (!cap.response.isOk) {
-                        appendLog("Interval", "Shot failed: ${PtpConstants.ResponseCode.nameOf(cap.response.code)}", isError = true)
+
+                    val shotStart = System.currentTimeMillis()
+                    val shotLabel = "间隔拍摄 ${completed + 1}/$totalLabel"
+                    val response = try {
+                        driverActionMutex.withLock { captureIntervalShot(d, shotLabel, afBeforeShot, astroLive) }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: IOException) {
+                        // The cable dropped mid-shot. Treat it like a detach and retake this frame after reconnecting.
+                        appendLog("Interval", "Connection lost during shot: ${e.message}", isError = true)
+                        disconnectSuspend(userInitiated = false)
+                        continue
+                    }
+
+                    if (!response.isOk) {
+                        appendLog("Interval", "Shot failed: ${PtpConstants.ResponseCode.nameOf(response.code)}", isError = true)
                         _uiState.update {
-                            it.copy(statusBanner = "间隔拍摄第 ${completed + 1} 张失败: ${PtpConstants.ResponseCode.nameOf(cap.response.code)}")
+                            it.copy(statusBanner = "间隔拍摄第 ${completed + 1} 张失败: ${PtpConstants.ResponseCode.nameOf(response.code)}")
                         }
-                        if (cap.response.code == PtpConstants.ResponseCode.STORE_FULL) {
+                        if (response.code == PtpConstants.ResponseCode.STORE_FULL) {
+                            endReason = "存储卡已满，间隔摄影已结束（已拍 $completed 张）"
                             break
                         }
                     } else {
                         completed++
-                        val handle = cap.objectHandle
-                        if (handle != null && _uiState.value.autoFetchThumb) {
-                            driverActionMutex.withLock {
-                                fetchAndPublishThumbnail(d, handle, "间隔拍摄 $completed/${if (safeTotal == 0) "∞" else safeTotal}")
-                            }
-                        }
                     }
 
                     val hasMore = safeTotal == 0 || completed < safeTotal
@@ -987,21 +1142,121 @@ class CameraHostManager private constructor(context: Context) {
                     val remainingMs = max(200L, (nextEpoch ?: 0L) - System.currentTimeMillis())
                     delay(remainingMs)
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (t: Throwable) {
                 appendLog("Interval", "Interval stopped with error: ${t.message}", isError = true)
             } finally {
+                val reason = endReason
+                val stillConnected = _uiState.value.connectionState == CameraConnectionState.CONNECTED
                 _uiState.update {
                     it.copy(
                         intervalActive = false,
                         intervalNextShotEpochMs = null,
-                        statusBanner = "间隔摄影已结束（共拍摄 $completed 张）",
+                        intervalReconnecting = false,
+                        intervalReconnectDeadlineMs = null,
+                        intervalAstroLive = false,
+                        statusBanner = reason ?: "间隔摄影已结束（共拍摄 $completed 张）",
                     )
                 }
+                if (astroLive) {
+                    astroController.endLiveSession()
+                }
                 updateWakeLockState()
-                publishStateToWatch()
+                if (!stillConnected) {
+                    CameraHostService.stop(appContext)
+                }
+                withContext(NonCancellable) { publishStateToWatch() }
             }
         }
         return CommandOutcome(true, "已启动手机托管间隔摄影", PtpConstants.ResponseCode.OK)
+    }
+
+    /** Takes one interval frame. Caller holds [driverActionMutex]. */
+    private suspend fun captureIntervalShot(
+        d: NikonZDriver,
+        label: String,
+        afBeforeShot: Boolean,
+        astroLive: Boolean,
+    ): com.nikonremote.ptp.PtpResponse {
+        val autoThumb = _uiState.value.autoFetchThumb
+        if (!astroLive) {
+            val cap = d.captureToCard(withAf = afBeforeShot, fetchObjectHandle = autoThumb)
+            val handle = cap.objectHandle
+            if (cap.response.isOk && handle != null && autoThumb) {
+                fetchAndPublishThumbnail(d, handle, label)
+            }
+            return cap.response
+        }
+
+        // Live stacking needs the NEF itself, so collect every object the shot produced (RAW+JPEG gives two).
+        val cap = d.captureToCardCollectingHandles(withAf = afBeforeShot)
+        if (!cap.response.isOk) return cap.response
+        val raw = cap.objects.firstOrNull { it.isRaw }
+        val thumbSource = cap.objects.firstOrNull { it.isJpeg } ?: raw ?: cap.objects.firstOrNull()
+        if (autoThumb && thumbSource != null) {
+            fetchAndPublishThumbnail(d, thumbSource.handle, label)
+        }
+        if (raw == null) {
+            astroController.reportLiveFrameSkipped("未找到 NEF 原图：请把相机画质设为 RAW 或 RAW+JPEG")
+            return cap.response
+        }
+        val dest = astroController.nextLiveFrameFile(raw.filename)
+        val dl = d.downloadObjectToFile(raw.handle, dest, timeoutMs = 60_000)
+        if (dl.response.isOk && dest.exists() && dest.length() > 0L) {
+            astroController.enqueueFrame(dest)
+        } else {
+            dest.delete()
+            astroController.reportLiveFrameSkipped("NEF 下载失败: ${PtpConstants.ResponseCode.nameOf(dl.response.code)}")
+        }
+        return cap.response
+    }
+
+    private fun currentConnectedDriver(): NikonZDriver? =
+        driver?.takeIf { _uiState.value.connectionState == CameraConnectionState.CONNECTED }
+
+    /**
+     * Pauses the interval sequence while the camera is gone and keeps retrying for
+     * [INTERVAL_RECONNECT_WINDOW_MS]. Returns the new driver, or null when the window runs out.
+     */
+    private suspend fun awaitIntervalReconnect(): NikonZDriver? {
+        val deadline = System.currentTimeMillis() + INTERVAL_RECONNECT_WINDOW_MS
+        appendLog("Interval", "Waiting up to ${INTERVAL_RECONNECT_WINDOW_MS / 1000}s for camera to reconnect", isError = true)
+        _uiState.update {
+            it.copy(
+                intervalReconnecting = true,
+                intervalReconnectDeadlineMs = deadline,
+                intervalNextShotEpochMs = null,
+                statusBanner = "相机连接中断，正在尝试重连…（${INTERVAL_RECONNECT_WINDOW_MS / 1000} 秒内恢复将自动继续）",
+            )
+        }
+        updateWakeLockState(active = true)
+        publishStateToWatch()
+        try {
+            while (System.currentTimeMillis() < deadline) {
+                currentConnectedDriver()?.let { return it }
+                try {
+                    ensureConnectedIfPermitted()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    appendLog("Interval", "Reconnect attempt failed: ${t.message}", isError = true)
+                }
+                currentConnectedDriver()?.let { return it }
+                delay(INTERVAL_RECONNECT_POLL_MS)
+            }
+            return currentConnectedDriver()
+        } finally {
+            val resumed = currentConnectedDriver() != null
+            _uiState.update {
+                it.copy(
+                    intervalReconnecting = false,
+                    intervalReconnectDeadlineMs = null,
+                    statusBanner = if (resumed) "相机已重新连接，间隔摄影继续" else it.statusBanner,
+                )
+            }
+            if (resumed) appendLog("Interval", "Camera reconnected, resuming interval")
+        }
     }
 
     fun stopInterval() {
@@ -1017,6 +1272,9 @@ class CameraHostManager private constructor(context: Context) {
             it.copy(
                 intervalActive = false,
                 intervalNextShotEpochMs = null,
+                intervalReconnecting = false,
+                intervalReconnectDeadlineMs = null,
+                intervalAstroLive = false,
                 statusBanner = if (wasActive) "已停止间隔摄影（已拍 $completed 张）" else "当前未运行间隔摄影",
             )
         }
@@ -1198,7 +1456,7 @@ class CameraHostManager private constructor(context: Context) {
             it.copy(
                 batteryPercent = exposure.batteryPercent,
                 exposureMode = exposure.exposureMode,
-                properties = exposure.properties,
+                properties = it.withPendingKept(exposure.properties),
                 applicationMode = exposure.applicationMode,
                 liveViewSelector = exposure.liveViewSelector,
             )
@@ -1386,6 +1644,9 @@ class CameraHostManager private constructor(context: Context) {
         private const val MAX_LOG_LINES = 200
         private const val EVENT_POLL_INTERVAL_MS = 2000L
         private const val WAKE_LOCK_TIMEOUT_MS = 4 * 60 * 60 * 1000L
+        private const val PROPERTY_WRITE_DEBOUNCE_MS = 300L
+        private const val INTERVAL_RECONNECT_WINDOW_MS = 30_000L
+        private const val INTERVAL_RECONNECT_POLL_MS = 1_000L
 
         @Volatile
         private var instance: CameraHostManager? = null

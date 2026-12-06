@@ -289,7 +289,13 @@ fun ProbeScreen(
                                         onClick = onStopInterval,
                                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626)),
                                     ) {
-                                        Text("停止间隔摄影 (${state.intervalCompletedShots}/$totalStr)")
+                                        Text(
+                                            if (state.intervalReconnecting) {
+                                                "停止间隔摄影（相机重连中，已拍 ${state.intervalCompletedShots}/$totalStr）"
+                                            } else {
+                                                "停止间隔摄影 (${state.intervalCompletedShots}/$totalStr)"
+                                            },
+                                        )
                                     }
                                 }
                                 if (state.movieRecording) {
@@ -331,16 +337,16 @@ fun ProbeScreen(
                                 )
                             }
 
-                            ExposureRow("光圈 F", state.properties[CameraPropertyId.F_NUMBER]) { delta ->
+                            ExposureRow("光圈 F", state.properties[CameraPropertyId.F_NUMBER], pending = CameraPropertyId.F_NUMBER in state.pendingProperties) { delta ->
                                 onStepProperty(CameraPropertyId.F_NUMBER, delta)
                             }
-                            ExposureRow("快门 S", state.properties[CameraPropertyId.SHUTTER_SPEED]) { delta ->
+                            ExposureRow("快门 S", state.properties[CameraPropertyId.SHUTTER_SPEED], pending = CameraPropertyId.SHUTTER_SPEED in state.pendingProperties) { delta ->
                                 onStepProperty(CameraPropertyId.SHUTTER_SPEED, delta)
                             }
-                            ExposureRow("感光度 ISO", state.properties[CameraPropertyId.ISO]) { delta ->
+                            ExposureRow("感光度 ISO", state.properties[CameraPropertyId.ISO], pending = CameraPropertyId.ISO in state.pendingProperties) { delta ->
                                 onStepProperty(CameraPropertyId.ISO, delta)
                             }
-                            ExposureRow("曝光补偿 EV", state.properties[CameraPropertyId.EV_BIAS]) { delta ->
+                            ExposureRow("曝光补偿 EV", state.properties[CameraPropertyId.EV_BIAS], pending = CameraPropertyId.EV_BIAS in state.pendingProperties) { delta ->
                                 onStepProperty(CameraPropertyId.EV_BIAS, delta)
                             }
                         }
@@ -527,6 +533,7 @@ fun ProbeScreen(
 private fun ExposureRow(
     title: String,
     prop: PropertyState?,
+    pending: Boolean,
     onStep: (Int) -> Unit,
 ) {
     val label = prop?.currentLabel ?: "--"
@@ -543,7 +550,15 @@ private fun ExposureRow(
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Text(title, style = MaterialTheme.typography.labelSmall, color = Color(0xFF94A3B8))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(title, style = MaterialTheme.typography.labelSmall, color = Color(0xFF94A3B8))
+                    if (pending) {
+                        Spacer(Modifier.width(6.dp))
+                        Box(Modifier.size(6.dp).background(Color(0xFF38BDF8), RoundedCornerShape(3.dp)))
+                        Spacer(Modifier.width(4.dp))
+                        Text("等待相机确认", style = MaterialTheme.typography.labelSmall, color = Color(0xFF38BDF8))
+                    }
+                }
                 Text(
                     text = label,
                     style = MaterialTheme.typography.titleMedium,

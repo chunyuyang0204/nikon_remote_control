@@ -3,12 +3,15 @@ package com.nikonremote.app
 import android.app.Application
 import android.content.Intent
 import android.graphics.Bitmap
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
+import com.nikonremote.app.astro.AstroUiState
 import com.nikonremote.app.focus.FocusRangeMode
 import com.nikonremote.app.focus.FocusStackUiState
 import com.nikonremote.app.focus.FocusViewportMode
 import com.nikonremote.app.host.CameraHostManager
 import com.nikonremote.app.wear.ConnectedWatchNode
+import com.nikonremote.astro.DemosaicMode
 import com.nikonremote.ptp.FocusDriveDirection
 import com.nikonremote.ptp.NikonQuirkProfile
 import com.nikonremote.shared.model.CameraConnectionState
@@ -35,6 +38,8 @@ data class ProbeUiState(
     val batteryPercent: Int? = null,
     val exposureMode: ExposureMode = ExposureMode.UNKNOWN,
     val properties: Map<CameraPropertyId, PropertyState> = emptyMap(),
+    /** Properties changed optimistically in the UI and not yet confirmed by the camera. */
+    val pendingProperties: Set<CameraPropertyId> = emptySet(),
     val applicationMode: Int? = null,
     val liveViewSelector: Int? = null,
     val hostModeActive: Boolean = false,
@@ -53,6 +58,9 @@ data class ProbeUiState(
     val intervalTotalShots: Int = 0,
     val intervalSeconds: Int = 0,
     val intervalNextShotEpochMs: Long? = null,
+    val intervalReconnecting: Boolean = false,
+    val intervalReconnectDeadlineMs: Long? = null,
+    val intervalAstroLive: Boolean = false,
     val connectedWatches: List<ConnectedWatchNode> = emptyList(),
     val lastWatchSyncMs: Long? = null,
     val busyAction: Boolean = false,
@@ -66,6 +74,7 @@ class ProbeViewModel(application: Application) : AndroidViewModel(application) {
     private val hostManager = CameraHostManager.getInstance(application)
     val uiState: StateFlow<ProbeUiState> = hostManager.uiState
     val focusUiState: StateFlow<FocusStackUiState> = hostManager.focusController.uiState
+    val astroUiState: StateFlow<AstroUiState> = hostManager.astroController.uiState
 
     fun refreshUsbDevices() = hostManager.refreshUsbDevices()
 
@@ -96,6 +105,9 @@ class ProbeViewModel(application: Application) : AndroidViewModel(application) {
     fun stopBulb() = hostManager.stopBulb()
 
     fun stopInterval() = hostManager.stopInterval()
+
+    fun startInterval(intervalSeconds: Int, totalShots: Int, astroLive: Boolean) =
+        hostManager.startInterval(intervalSeconds = intervalSeconds, totalShots = totalShots, astroLive = astroLive)
 
     fun setAppMode(mode: Int) = hostManager.setAppMode(mode)
 
@@ -132,4 +144,12 @@ class ProbeViewModel(application: Application) : AndroidViewModel(application) {
     fun stopFocusStacking() = hostManager.focusController.stopFocusStacking()
     fun saveFocusPreviewJpeg() = hostManager.focusController.savePreviewJpeg()
     fun runFocusFullResRefine() = hostManager.focusController.runFullResolutionRefine()
+
+    // Astro stacking controls
+    fun setAstroDemosaicMode(mode: DemosaicMode) = hostManager.astroController.setDemosaicMode(mode)
+    fun importAstroFromCamera(count: Int) = hostManager.astroController.importRecentFromCamera(count)
+    fun importAstroFiles(uris: List<Uri>) = hostManager.astroController.importFiles(uris)
+    fun setAstroFrameAccepted(frameIndex: Int, accepted: Boolean) = hostManager.astroController.setFrameAccepted(frameIndex, accepted)
+    fun exportAstroStack() = hostManager.astroController.export()
+    fun resetAstroStack() = hostManager.astroController.resetSession()
 }

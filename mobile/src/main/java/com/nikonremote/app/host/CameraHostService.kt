@@ -137,6 +137,7 @@ class CameraHostService : Service() {
                 val target = state.bulbTargetSeconds?.let { " / ${formatElapsedSeconds(it)}" } ?: ""
                 "B 门长曝光进行中 · ${formatElapsedSeconds(state.bulbElapsedSec)}$target"
             }
+            state.intervalReconnecting -> "间隔摄影暂停 · 相机连接中断，正在重连…"
             state.intervalActive -> {
                 val totalStr = if (state.intervalTotalShots > 0) "${state.intervalTotalShots}" else "∞"
                 "间隔摄影托管中 · ${state.intervalCompletedShots}/$totalStr 张"
@@ -186,11 +187,16 @@ class CameraHostService : Service() {
                 actionPendingIntent(ACTION_STOP_MOVIE, 3),
             )
         }
-        builder.addAction(
-            android.R.drawable.ic_menu_close_clear_cancel,
-            "断开相机",
-            actionPendingIntent(ACTION_DISCONNECT, 4),
-        )
+        // Disconnecting mid-task would throw away the running exposure/sequence; that path goes through
+        // the in-app confirmation dialog instead of a one-tap notification action.
+        val longTaskRunning = state.bulbActive || state.intervalActive || state.movieRecording
+        if (!longTaskRunning) {
+            builder.addAction(
+                android.R.drawable.ic_menu_close_clear_cancel,
+                "断开相机",
+                actionPendingIntent(ACTION_DISCONNECT, 4),
+            )
+        }
 
         return builder.build()
     }
