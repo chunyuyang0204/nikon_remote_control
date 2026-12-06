@@ -8,9 +8,12 @@ import android.graphics.BitmapFactory
 import android.hardware.usb.UsbManager
 import android.os.Debug
 import android.util.Log
+import com.nikonremote.astro.AlignmentMode
 import com.nikonremote.astro.AstroStackerSession
+import com.nikonremote.astro.BlendMode
 import com.nikonremote.astro.DemosaicMode
 import com.nikonremote.astro.StackConfig
+import com.nikonremote.astro.StackMode
 import com.nikonremote.focus.FocusStackConfig
 import com.nikonremote.focus.FocusStackerSession
 import com.nikonremote.focus.FocusViewMode
@@ -40,6 +43,7 @@ class DebugProbeReceiver : BroadcastReceiver() {
         if (intent.action != ACTION) return
         val cmd = intent.getStringExtra("cmd") ?: "dump"
         val forceCapture = intent.getBooleanExtra("capture", false)
+        val offline = intent.getBooleanExtra("offline", false)
         val focusFrames = intent.getIntExtra("frames", 7).coerceIn(2, 30)
         val focusStep = intent.getIntExtra("step", 450).coerceIn(1, 32767)
         val focusNearPre = intent.getIntExtra("near_pre", 800).coerceIn(0, 32767)
@@ -59,12 +63,40 @@ class DebugProbeReceiver : BroadcastReceiver() {
             try {
                 mutex.withLock {
                     log("=== DebugProbe cmd=$cmd ===")
+                    if (cmd == "normal_probe" && offline) {
+                        val outDir = appContext.getExternalFilesDir(null) ?: appContext.filesDir
+                        val cachedNef = File(outDir, "debug_z5.nef")
+                        if (!cachedNef.exists() || cachedNef.length() == 0L) {
+                            log("ERROR: Missing cached ${cachedNef.absolutePath}")
+                        } else {
+                            log("Offline normal_probe on cached ${cachedNef.name} (${cachedNef.length() / (1024 * 1024)}MB)")
+                            val files = listOf(cachedNef, cachedNef, cachedNef)
+                            runNormalSessionBench(files, BlendMode.MEAN, outDir, true, ::log)
+                            runNormalSessionBench(files, BlendMode.SIGMA_CLIP, outDir, false, ::log)
+                            log("=== DONE cmd=$cmd ===")
+                        }
+                        writeOut(appContext, cmd, outLines)
+                        return@withLock
+                    }
                     val usbManager = appContext.getSystemService(Context.USB_SERVICE) as UsbManager
                     val devices = usbManager.deviceList.values
                     val device = devices.firstOrNull { it.vendorId == PtpConstants.NIKON_USB_VENDOR_ID }
                         ?: devices.firstOrNull()
 
                     if (device == null) {
+                        if (cmd == "normal_probe") {
+                            val outDir = appContext.getExternalFilesDir(null) ?: appContext.filesDir
+                            val cachedNef = File(outDir, "debug_z5.nef")
+                            if (cachedNef.exists() && cachedNef.length() > 0L) {
+                                log("No USB device attached; running offline normal_probe on cached ${cachedNef.name} (${cachedNef.length() / (1024 * 1024)}MB)")
+                                val files = listOf(cachedNef, cachedNef, cachedNef)
+                                runNormalSessionBench(files, BlendMode.MEAN, outDir, true, ::log)
+                                runNormalSessionBench(files, BlendMode.SIGMA_CLIP, outDir, false, ::log)
+                                log("=== DONE cmd=$cmd ===")
+                                writeOut(appContext, cmd, outLines)
+                                return@withLock
+                            }
+                        }
                         log("ERROR: No USB device attached")
                         writeOut(appContext, cmd, outLines)
                         return@withLock
@@ -95,6 +127,7 @@ class DebugProbeReceiver : BroadcastReceiver() {
                             "bulb" -> runBulb(driver, ::log)
                             "movie_probe" -> runMovieProbe(driver, snap.allPropCodes, ::log)
                             "astro_probe" -> runAstroProbe(appContext, driver, forceCapture, ::log) { writeOut(appContext, cmd, outLines) }
+                            "normal_probe" -> runNormalProbe(appContext, driver, ::log) { writeOut(appContext, cmd, outLines) }
                             "focus_probe" -> runFocusProbe(
                                 context = appContext,
                                 driver = driver,
@@ -562,6 +595,125 @@ class DebugProbeReceiver : BroadcastReceiver() {
         )
         fitsFile.delete()
         tiffFile?.delete()
+    }
+
+    private suspend fun runNormalProbe(
+        context: Context,
+        driver: NikonZDriver,
+        log: (String) -> Unit,
+        flush: () -> Unit,
+    ) {
+        log("LibRaw version=${AstroStackerSession.libRawVersion()}")
+        val handles = driver.getObjectHandles()
+        val nefHandles = ArrayList<Pair<Long, String>>()
+        for (h in handles.takeLast(20).reversed()) {
+            val info = driver.getObjectInfo(h) ?: continue
+            if (info.isNef) {
+                nefHandles.add(h to info.filename)
+                if (nefHandles.size >= 3) break
+            }
+        }
+        if (nefHandles.isEmpty()) {
+            log("ERROR: No NEF files on Z5 SD card for normal_probe")
+            return
+        }
+        nefHandles.reverse()
+        log("Selected ${nefHandles.size} NEF(s): ${nefHandles.joinToString { it.second }}")
+        flush()
+
+        val outDir = context.getExternalFilesDir(null) ?: context.filesDir
+        val downloaded = ArrayList<File>()
+        try {
+            for ((idx, pair) in nefHandles.withIndex()) {
+                val (h, name) = pair
+                val dst = File(outDir, "debug_normal_$idx.nef")
+                val dl = driver.downloadObjectToFile(h, dst, timeoutMs = 45_000)
+                val mb = dl.bytesWritten / (1024.0 * 1024.0)
+                log("Download[$idx] $name -> ${PtpConstants.ResponseCode.nameOf(dl.response.code)} ${"%.2f".format(mb)}MB in ${dl.elapsedMs}ms")
+                if (dl.response.isOk && dst.exists() && dst.length() > 0L) {
+                    downloaded.add(dst)
+                }
+            }
+            flush()
+            if (downloaded.isEmpty()) return
+
+            runNormalSessionBench(
+                files = downloaded,
+                blendMode = BlendMode.MEAN,
+                outDir = outDir,
+                savePreviewJpeg = true,
+                log = log,
+            )
+            flush()
+
+            if (downloaded.size >= 2) {
+                runNormalSessionBench(
+                    files = downloaded,
+                    blendMode = BlendMode.SIGMA_CLIP,
+                    outDir = outDir,
+                    savePreviewJpeg = false,
+                    log = log,
+                )
+            }
+        } finally {
+            downloaded.forEach { it.delete() }
+        }
+    }
+
+    private suspend fun runNormalSessionBench(
+        files: List<File>,
+        blendMode: BlendMode,
+        outDir: File,
+        savePreviewJpeg: Boolean,
+        log: (String) -> Unit,
+    ) {
+        val heapStart = Debug.getNativeHeapAllocatedSize() / (1024.0 * 1024.0)
+        val cfg = StackConfig(
+            demosaicMode = DemosaicMode.MALVAR_MHC,
+            stackMode = StackMode.NORMAL,
+            alignmentMode = AlignmentMode.IMAGE_PYRAMID,
+            blendMode = blendMode,
+            minImageCorr = 0.45f,
+        )
+        AstroStackerSession(cfg).use { session ->
+            for ((idx, f) in files.withIndex()) {
+                val t0 = System.currentTimeMillis()
+                val res = session.addLightFile(f.absolutePath)
+                val ms = System.currentTimeMillis() - t0
+                log(
+                    "[NORMAL/${blendMode.name}] add[$idx]=${ms}ms accepted=${res.accepted} " +
+                        "corr=${"%.3f".format(res.alignmentScore)} msg='${res.message}'",
+                )
+            }
+            val tPrev = System.currentTimeMillis()
+            val bmp = session.renderLivePreview(maxEdge = 1600)
+            val prevMs = System.currentTimeMillis() - tPrev
+            if (bmp != null && savePreviewJpeg) {
+                val jpg = File(outDir, "debug_preview_normal.jpg")
+                jpg.outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 90, it) }
+                log("[NORMAL/${blendMode.name}] sRGB preview=${bmp.width}x${bmp.height} in ${prevMs}ms -> ${jpg.absolutePath} (${jpg.length() / 1024}KB)")
+            } else {
+                log("[NORMAL/${blendMode.name}] sRGB preview=${bmp?.width}x${bmp?.height} in ${prevMs}ms")
+            }
+            bmp?.recycle()
+
+            val fitsFile = File(outDir, "debug_normal_${blendMode.name.lowercase()}.fits")
+            val tExp = System.currentTimeMillis()
+            val summary = session.finalizeAndExport(
+                outFitsPath = fitsFile.absolutePath,
+                outTiffPath = "",
+                stretchTiff = false,
+            )
+            val expMs = System.currentTimeMillis() - tExp
+            val heapPeak = Debug.getNativeHeapAllocatedSize() / (1024.0 * 1024.0)
+            log(
+                "[NORMAL/${blendMode.name}] export=${expMs}ms ok=${summary.success} " +
+                    "accepted=${summary.acceptedFrames}/${summary.totalFrames} " +
+                    "out=${summary.width}x${summary.height} fits=${fitsFile.length() / (1024 * 1024)}MB " +
+                    "nativeHeap=${"%.1f".format(heapStart)}->${"%.1f".format(heapPeak)}MB",
+            )
+            fitsFile.delete()
+        }
     }
 
     private suspend fun runFocusProbe(

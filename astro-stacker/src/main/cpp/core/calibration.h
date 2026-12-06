@@ -33,7 +33,8 @@ bool calibrate_light_bayer(const BayerImageU16& light,
                            const MasterCalibration& cal,
                            BayerImageF32& out,
                            std::string& err,
-                           int max_threads = 0);
+                           int max_threads = 0,
+                           bool subtract_embedded_black = false);
 
 bool build_master_bias_from_files(const std::vector<std::string>& raw_paths,
                                   const std::string& out_fits_path,

@@ -312,6 +312,73 @@ inline float eval_stretched(float val, int c, const ChannelStretchParams& p) {
     return apply_mtf(std::clamp(clipped, 0.0f, 1.0f), p.midtone[c]);
 }
 
+float estimate_srgb_white_point(const RgbImageF32& img) {
+    const size_t n = img.pixel_count();
+    if (n == 0) return 1.0f;
+    const size_t stride = std::max<size_t>(1, n / 24000u);
+    std::vector<float> peaks;
+    peaks.reserve(n / stride + 1);
+    for (size_t i = 0; i < n; i += stride) {
+        const float m = std::max({0.0f, img.r[i], img.g[i], img.b[i]});
+        peaks.push_back(m);
+    }
+    if (peaks.empty()) return 1.0f;
+    const size_t p998_idx = std::min(peaks.size() - 1, (peaks.size() * 998u) / 1000u);
+    std::nth_element(peaks.begin(), peaks.begin() + static_cast<std::ptrdiff_t>(p998_idx), peaks.end());
+    return std::max(1.0f, peaks[p998_idx]);
+}
+
+inline float linear_to_srgb(float v) {
+    const float x = std::clamp(v, 0.0f, 1.0f);
+    if (x <= 0.0031308f) return 12.92f * x;
+    return 1.055f * std::pow(x, 1.0f / 2.4f) - 0.055f;
+}
+
+RgbImageF32 downsample_rgb_box(const RgbImageF32& img, int max_edge) {
+    RgbImageF32 small_img;
+    if (img.empty() || max_edge <= 0) return small_img;
+    const int long_edge = std::max(img.width, img.height);
+    int out_w = img.width;
+    int out_h = img.height;
+    if (long_edge > max_edge) {
+        const double scale = static_cast<double>(max_edge) / static_cast<double>(long_edge);
+        out_w = std::max(1, static_cast<int>(std::lround(img.width * scale)));
+        out_h = std::max(1, static_cast<int>(std::lround(img.height * scale)));
+    }
+    if (out_w == img.width && out_h == img.height) {
+        return img;
+    }
+    small_img.allocate(out_w, out_h);
+    const double sx = static_cast<double>(img.width) / static_cast<double>(out_w);
+    const double sy = static_cast<double>(img.height) / static_cast<double>(out_h);
+    for (int y = 0; y < out_h; ++y) {
+        const int sy0 = std::min(img.height - 1, static_cast<int>(y * sy));
+        const int sy1 = std::min(img.height, std::max(sy0 + 1, static_cast<int>((y + 1) * sy)));
+        for (int x = 0; x < out_w; ++x) {
+            const int sx0 = std::min(img.width - 1, static_cast<int>(x * sx));
+            const int sx1 = std::min(img.width, std::max(sx0 + 1, static_cast<int>((x + 1) * sx)));
+            double sr = 0.0, sg = 0.0, sb = 0.0;
+            int cnt = 0;
+            for (int iy = sy0; iy < sy1; ++iy) {
+                const size_t row_off = static_cast<size_t>(iy) * static_cast<size_t>(img.width);
+                for (int ix = sx0; ix < sx1; ++ix) {
+                    const size_t idx = row_off + static_cast<size_t>(ix);
+                    sr += img.r[idx];
+                    sg += img.g[idx];
+                    sb += img.b[idx];
+                    ++cnt;
+                }
+            }
+            const float inv = 1.0f / static_cast<float>(std::max(1, cnt));
+            const size_t dst_idx = static_cast<size_t>(y) * static_cast<size_t>(out_w) + static_cast<size_t>(x);
+            small_img.r[dst_idx] = static_cast<float>(sr) * inv;
+            small_img.g[dst_idx] = static_cast<float>(sg) * inv;
+            small_img.b[dst_idx] = static_cast<float>(sb) * inv;
+        }
+    }
+    return small_img;
+}
+
 void write_u16_le(std::ofstream& out, uint16_t v) {
     uint8_t b[2] = {static_cast<uint8_t>(v & 0xFFu), static_cast<uint8_t>((v >> 8) & 0xFFu)};
     out.write(reinterpret_cast<const char*>(b), 2);
@@ -423,7 +490,8 @@ bool read_fits_rgb_f32(const std::string& path,
 bool write_tiff_rgb16(const std::string& path,
                       const RgbImageF32& img,
                       bool auto_stretch,
-                      std::string& err) {
+                      std::string& err,
+                      bool is_normal_mode) {
     if (img.empty()) {
         err = "Cannot write empty RGB TIFF image";
         return false;
@@ -477,7 +545,13 @@ bool write_tiff_rgb16(const std::string& path,
 
     ChannelStretchParams stretch;
     float linear_scale = 1.0f;
-    if (auto_stretch) {
+    float srgb_inv_white = 1.0f;
+    const bool use_srgb_stretch = auto_stretch && is_normal_mode;
+    const bool use_mtf_stretch = auto_stretch && !is_normal_mode;
+
+    if (use_srgb_stretch) {
+        srgb_inv_white = 1.0f / estimate_srgb_white_point(img);
+    } else if (use_mtf_stretch) {
         stretch = estimate_mtf_params(img);
     } else {
         float max_val = 0.0f;
@@ -496,7 +570,11 @@ bool write_tiff_rgb16(const std::string& path,
         for (uint32_t x = 0; x < w; ++x) {
             const size_t idx = row_base + x;
             uint16_t rgb[3];
-            if (auto_stretch) {
+            if (use_srgb_stretch) {
+                rgb[0] = static_cast<uint16_t>(std::lround(linear_to_srgb(img.r[idx] * srgb_inv_white) * 65535.0f));
+                rgb[1] = static_cast<uint16_t>(std::lround(linear_to_srgb(img.g[idx] * srgb_inv_white) * 65535.0f));
+                rgb[2] = static_cast<uint16_t>(std::lround(linear_to_srgb(img.b[idx] * srgb_inv_white) * 65535.0f));
+            } else if (use_mtf_stretch) {
                 rgb[0] = static_cast<uint16_t>(std::lround(eval_stretched(img.r[idx], 0, stretch) * 65535.0f));
                 rgb[1] = static_cast<uint16_t>(std::lround(eval_stretched(img.g[idx], 1, stretch) * 65535.0f));
                 rgb[2] = static_cast<uint16_t>(std::lround(eval_stretched(img.b[idx], 2, stretch) * 65535.0f));
@@ -532,52 +610,11 @@ void compute_mtf_stretch_rgba8(const RgbImageF32& img,
     out_w = 0;
     out_h = 0;
     rgba_out.clear();
-    if (img.empty() || max_edge <= 0) return;
+    RgbImageF32 small_img = downsample_rgb_box(img, max_edge);
+    if (small_img.empty()) return;
 
-    const int long_edge = std::max(img.width, img.height);
-    if (long_edge <= max_edge) {
-        out_w = img.width;
-        out_h = img.height;
-    } else {
-        const double scale = static_cast<double>(max_edge) / static_cast<double>(long_edge);
-        out_w = std::max(1, static_cast<int>(std::lround(img.width * scale)));
-        out_h = std::max(1, static_cast<int>(std::lround(img.height * scale)));
-    }
-
-    RgbImageF32 small_img;
-    if (out_w == img.width && out_h == img.height) {
-        small_img = img;
-    } else {
-        small_img.allocate(out_w, out_h);
-        const double sx = static_cast<double>(img.width) / static_cast<double>(out_w);
-        const double sy = static_cast<double>(img.height) / static_cast<double>(out_h);
-        for (int y = 0; y < out_h; ++y) {
-            const int sy0 = std::min(img.height - 1, static_cast<int>(y * sy));
-            const int sy1 = std::min(img.height, std::max(sy0 + 1, static_cast<int>((y + 1) * sy)));
-            for (int x = 0; x < out_w; ++x) {
-                const int sx0 = std::min(img.width - 1, static_cast<int>(x * sx));
-                const int sx1 = std::min(img.width, std::max(sx0 + 1, static_cast<int>((x + 1) * sx)));
-                double sr = 0.0, sg = 0.0, sb = 0.0;
-                int cnt = 0;
-                for (int iy = sy0; iy < sy1; ++iy) {
-                    const size_t row_off = static_cast<size_t>(iy) * static_cast<size_t>(img.width);
-                    for (int ix = sx0; ix < sx1; ++ix) {
-                        const size_t idx = row_off + static_cast<size_t>(ix);
-                        sr += img.r[idx];
-                        sg += img.g[idx];
-                        sb += img.b[idx];
-                        ++cnt;
-                    }
-                }
-                const float inv = 1.0f / static_cast<float>(std::max(1, cnt));
-                const size_t dst_idx = static_cast<size_t>(y) * static_cast<size_t>(out_w) + static_cast<size_t>(x);
-                small_img.r[dst_idx] = static_cast<float>(sr) * inv;
-                small_img.g[dst_idx] = static_cast<float>(sg) * inv;
-                small_img.b[dst_idx] = static_cast<float>(sb) * inv;
-            }
-        }
-    }
-
+    out_w = small_img.width;
+    out_h = small_img.height;
     const ChannelStretchParams p = estimate_mtf_params(small_img);
     const size_t total = small_img.pixel_count();
     rgba_out.resize(total * 4u);
@@ -585,6 +622,30 @@ void compute_mtf_stretch_rgba8(const RgbImageF32& img,
         rgba_out[i * 4 + 0] = static_cast<uint8_t>(std::lround(eval_stretched(small_img.r[i], 0, p) * 255.0f));
         rgba_out[i * 4 + 1] = static_cast<uint8_t>(std::lround(eval_stretched(small_img.g[i], 1, p) * 255.0f));
         rgba_out[i * 4 + 2] = static_cast<uint8_t>(std::lround(eval_stretched(small_img.b[i], 2, p) * 255.0f));
+        rgba_out[i * 4 + 3] = 255;
+    }
+}
+
+void compute_srgb_preview_rgba8(const RgbImageF32& img,
+                                int max_edge,
+                                int& out_w,
+                                int& out_h,
+                                std::vector<uint8_t>& rgba_out) {
+    out_w = 0;
+    out_h = 0;
+    rgba_out.clear();
+    RgbImageF32 small_img = downsample_rgb_box(img, max_edge);
+    if (small_img.empty()) return;
+
+    out_w = small_img.width;
+    out_h = small_img.height;
+    const float inv_white = 1.0f / estimate_srgb_white_point(small_img);
+    const size_t total = small_img.pixel_count();
+    rgba_out.resize(total * 4u);
+    for (size_t i = 0; i < total; ++i) {
+        rgba_out[i * 4 + 0] = static_cast<uint8_t>(std::lround(linear_to_srgb(small_img.r[i] * inv_white) * 255.0f));
+        rgba_out[i * 4 + 1] = static_cast<uint8_t>(std::lround(linear_to_srgb(small_img.g[i] * inv_white) * 255.0f));
+        rgba_out[i * 4 + 2] = static_cast<uint8_t>(std::lround(linear_to_srgb(small_img.b[i] * inv_white) * 255.0f));
         rgba_out[i * 4 + 3] = 255;
     }
 }

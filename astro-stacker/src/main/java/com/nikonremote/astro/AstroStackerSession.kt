@@ -16,12 +16,17 @@ class AstroStackerSession(
     private val mutex = Mutex()
     private var handle: Long = AstroStackerNative.nativeCreateSession(
         demosaicMode = config.demosaicMode.nativeValue,
+        stackMode = config.stackMode.nativeValue,
+        alignmentMode = config.alignmentMode.nativeValue,
+        blendMode = config.blendMode.nativeValue,
         kappaSigma = config.kappaSigma,
         minStars = config.minStars,
         maxFwhm = config.maxFwhm,
         maxEccentricity = config.maxEccentricity,
         maxRmsPx = config.maxRmsPx,
         maxThreads = config.maxThreads,
+        applyWhiteBalance = config.applyWhiteBalance,
+        minImageCorr = config.minImageCorr,
     )
 
     suspend fun loadCalibration(

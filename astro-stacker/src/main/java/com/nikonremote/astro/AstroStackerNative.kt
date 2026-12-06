@@ -32,12 +32,17 @@ internal object AstroStackerNative {
 
     external fun nativeCreateSession(
         demosaicMode: Int,
+        stackMode: Int,
+        alignmentMode: Int,
+        blendMode: Int,
         kappaSigma: Float,
         minStars: Int,
         maxFwhm: Float,
         maxEccentricity: Float,
         maxRmsPx: Float,
         maxThreads: Int,
+        applyWhiteBalance: Boolean,
+        minImageCorr: Float,
     ): Long
 
     external fun nativeLoadCalibration(

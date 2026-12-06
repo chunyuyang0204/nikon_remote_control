@@ -83,6 +83,7 @@ std::string frame_result_to_json(const astro::FrameResult& r) {
         << "\"registrationSuccess\":" << (r.registration.success ? "true" : "false") << ","
         << "\"inlierCount\":" << r.registration.inlier_count << ","
         << "\"rmsErrorPx\":" << safe_json_float(r.registration.rms_error_px) << ","
+        << "\"alignmentScore\":" << safe_json_float(r.registration.alignment_score) << ","
         << "\"message\":\"" << json_escape(r.message) << "\""
         << "}";
     return oss.str();
@@ -186,22 +187,43 @@ JNIEXPORT jlong JNICALL
 Java_com_nikonremote_astro_AstroStackerNative_nativeCreateSession(
     JNIEnv*, jobject,
     jint demosaic_mode,
+    jint stack_mode,
+    jint alignment_mode,
+    jint blend_mode,
     jfloat kappa_sigma,
     jint min_stars,
     jfloat max_fwhm,
     jfloat max_eccentricity,
     jfloat max_rms_px,
-    jint max_threads) {
+    jint max_threads,
+    jboolean apply_white_balance,
+    jfloat min_image_corr) {
     astro::StackConfig cfg;
     cfg.demosaic_mode = (demosaic_mode == 1)
                             ? astro::DemosaicMode::SuperpixelBin2
                             : astro::DemosaicMode::MalvarMHC;
+    cfg.stack_mode = (stack_mode == 1)
+                         ? astro::StackMode::Normal
+                         : astro::StackMode::Astro;
+    switch (alignment_mode) {
+        case 1: cfg.alignment_mode = astro::AlignmentMode::None; break;
+        case 2: cfg.alignment_mode = astro::AlignmentMode::StarAffine; break;
+        case 3: cfg.alignment_mode = astro::AlignmentMode::ImagePyramid; break;
+        default: cfg.alignment_mode = astro::AlignmentMode::Auto; break;
+    }
+    switch (blend_mode) {
+        case 1: cfg.blend_mode = astro::BlendMode::Mean; break;
+        case 2: cfg.blend_mode = astro::BlendMode::Maximum; break;
+        default: cfg.blend_mode = astro::BlendMode::SigmaClip; break;
+    }
     cfg.kappa_sigma = kappa_sigma;
     cfg.min_stars = min_stars;
     cfg.max_fwhm = max_fwhm;
     cfg.max_eccentricity = max_eccentricity;
     cfg.max_rms_px = max_rms_px;
     cfg.max_threads = max_threads;
+    cfg.apply_white_balance = (apply_white_balance == JNI_TRUE);
+    cfg.min_image_corr = min_image_corr;
     auto* session = new astro::DeepSkyStackSession(cfg);
     return reinterpret_cast<jlong>(session);
 }

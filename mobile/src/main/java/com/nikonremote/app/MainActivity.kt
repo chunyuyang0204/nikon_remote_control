@@ -9,10 +9,33 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.togetherWith
+import androidx.compose.material.icons.filled.Tune
+import com.nikonremote.app.camera.CameraActions
+import com.nikonremote.app.camera.CameraScreen
+import com.nikonremote.app.camera.ConnectScreen
+import com.nikonremote.app.device.DeviceActions
+import com.nikonremote.app.device.DeviceScreen
+import com.nikonremote.app.ui.Palette
+import com.nikonremote.shared.model.CameraConnectionState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.consumeWindowInsets
@@ -33,10 +56,14 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import com.nikonremote.app.ui.NikonRemoteTheme
+import com.nikonremote.app.ui.isLandscapeLayout
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -71,8 +98,11 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        requestNotificationPermissionIfNeeded()
-        viewModel.handleIncomingUsbIntent(intent)
+        // Rotation recreates the activity; only act on the launch intent once.
+        if (savedInstanceState == null) {
+            requestNotificationPermissionIfNeeded()
+            viewModel.handleIncomingUsbIntent(intent)
+        }
 
         setContent {
             NikonRemoteTheme {
@@ -81,8 +111,40 @@ class MainActivity : ComponentActivity() {
                 val astroState by viewModel.astroUiState.collectAsState()
                 var selectedTab by rememberSaveable { mutableIntStateOf(TAB_CAMERA) }
                 var showDisconnectConfirm by remember { mutableStateOf(false) }
+                val landscape = isLandscapeLayout()
+                val cameraActions = remember {
+                    CameraActions(
+                        onSetProperty = viewModel::setProperty,
+                        onTriggerAf = viewModel::triggerAf,
+                        onCapture = viewModel::capturePhoto,
+                        onStartBulb = viewModel::startBulb,
+                        onStopBulb = viewModel::stopBulb,
+                        onStartInterval = { sec, total -> viewModel.startInterval(sec, total, astroLive = false) },
+                        onStopInterval = viewModel::stopInterval,
+                        onStartMovie = viewModel::startMovie,
+                        onStopMovie = viewModel::stopMovie,
+                        onToggleAutoThumb = viewModel::toggleAutoFetchThumb,
+                    )
+                }
+                val deviceActions = remember {
+                    DeviceActions(
+                        onRefreshState = viewModel::refreshState,
+                        onDisconnect = { showDisconnectConfirm = true },
+                        onToggleAutoThumb = viewModel::toggleAutoFetchThumb,
+                        onSetHostMode = viewModel::setHostMode,
+                        onSyncWatch = viewModel::syncToWatchNow,
+                        onSetAppMode = viewModel::setAppMode,
+                        onSetLiveView = viewModel::setLiveView,
+                        onPollEvents = viewModel::pollEventsOnce,
+                        onExportReport = viewModel::exportDiagnosticReport,
+                        onClearLogs = viewModel::clearLogs,
+                    )
+                }
 
                 val task = runningTask(state, focusState)
+                // Keeps the capsule's content alive while it animates out.
+                var lastTask by remember { mutableStateOf(task) }
+                if (task != null) lastTask = task
                 var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
                 LaunchedEffect(task != null) {
                     while (task != null) {
@@ -105,105 +167,108 @@ class MainActivity : ComponentActivity() {
 
                 Scaffold(
                     topBar = {
-                        if (task != null && task.tab != selectedTab) {
-                            TaskCapsule(task = task, nowMs = nowMs, onClick = { selectedTab = task.tab })
+                        AnimatedVisibility(
+                            visible = !landscape && task != null && task.tab != selectedTab,
+                            enter = expandVertically() + fadeIn(),
+                            exit = shrinkVertically() + fadeOut(),
+                        ) {
+                            lastTask?.let { TaskCapsule(task = it, nowMs = nowMs, onClick = { selectedTab = it.tab }) }
                         }
                     },
                     bottomBar = {
-                        NavigationBar(containerColor = Color(0xFF14171C)) {
-                            NavigationBarItem(
-                                selected = selectedTab == TAB_CAMERA,
-                                onClick = { selectedTab = TAB_CAMERA },
-                                icon = { Icon(Icons.Default.CameraAlt, contentDescription = "相机控制") },
-                                label = { Text("相机控制") },
-                            )
-                            NavigationBarItem(
-                                selected = selectedTab == TAB_FOCUS,
-                                onClick = { selectedTab = TAB_FOCUS },
-                                icon = { Icon(Icons.Default.Layers, contentDescription = "景深合成") },
-                                label = { Text("景深合成") },
-                            )
-                            NavigationBarItem(
-                                selected = selectedTab == TAB_ASTRO,
-                                onClick = { selectedTab = TAB_ASTRO },
-                                icon = { Icon(Icons.Default.AutoAwesome, contentDescription = "星空叠加") },
-                                label = { Text("星空叠加") },
-                            )
+                        if (!landscape) {
+                            NavigationBar(containerColor = Palette.Surface, tonalElevation = 0.dp) {
+                                APP_TABS.forEach { tab ->
+                                    NavigationBarItem(
+                                        selected = selectedTab == tab.id,
+                                        onClick = { selectedTab = tab.id },
+                                        icon = { Icon(tab.icon, contentDescription = tab.label) },
+                                        label = { Text(tab.label) },
+                                    )
+                                }
+                            }
                         }
                     },
-                    containerColor = Color(0xFF0D0F12),
+                    containerColor = Palette.Background,
+                    // Landscape puts the camera cutout on a side edge; keep content clear of it.
+                    contentWindowInsets = WindowInsets.systemBars.union(WindowInsets.displayCutout),
                 ) { innerPadding ->
-                    Box(
+                    Row(
                         modifier = Modifier
                             .fillMaxSize()
-                            .padding(
-                                top = innerPadding.calculateTopPadding(),
-                                bottom = innerPadding.calculateBottomPadding(),
-                            )
+                            .padding(innerPadding)
                             .consumeWindowInsets(innerPadding),
                     ) {
-                        if (selectedTab == TAB_CAMERA) {
-                            ProbeScreen(
-                                state = state,
-                                onRefreshUsb = viewModel::refreshUsbDevices,
-                                onConnectPreferred = viewModel::connectPreferredDevice,
-                                onConnectDevice = viewModel::requestOrConnect,
-                                onDisconnect = { showDisconnectConfirm = true },
-                                onRefreshState = viewModel::refreshState,
-                                onStepProperty = viewModel::stepProperty,
-                                onTriggerAf = viewModel::triggerAf,
-                                onCapture = viewModel::capturePhoto,
-                                onToggleAutoThumb = viewModel::toggleAutoFetchThumb,
-                                onStartBulb = { viewModel.startBulb(null) },
-                                onStopBulb = viewModel::stopBulb,
-                                onStopInterval = viewModel::stopInterval,
-                                onSyncWatch = viewModel::syncToWatchNow,
-                                onSetAppMode = viewModel::setAppMode,
-                                onSetLiveView = viewModel::setLiveView,
-                                onStartMovie = viewModel::startMovie,
-                                onStopMovie = viewModel::stopMovie,
-                                onSetHostMode = viewModel::setHostMode,
-                                onPollEvents = viewModel::pollEventsOnce,
-                                onExportReport = viewModel::exportDiagnosticReport,
-                                onClearLogs = viewModel::clearLogs,
+                        if (landscape) {
+                            AppNavigationRail(
+                                selectedTab = selectedTab,
+                                onSelect = { selectedTab = it },
+                                task = task?.takeIf { it.tab != selectedTab },
+                                nowMs = nowMs,
                             )
-                        } else if (selectedTab == TAB_ASTRO) {
-                            AstroStackScreen(
-                                cameraState = state,
-                                astroState = astroState,
-                                onStartLiveInterval = { sec, total -> viewModel.startInterval(sec, total, astroLive = true) },
-                                onStopInterval = viewModel::stopInterval,
-                                onImportFromCamera = viewModel::importAstroFromCamera,
-                                onImportFiles = viewModel::importAstroFiles,
-                                onSetDemosaicMode = viewModel::setAstroDemosaicMode,
-                                onSetFrameAccepted = viewModel::setAstroFrameAccepted,
-                                onExport = viewModel::exportAstroStack,
-                                onReset = viewModel::resetAstroStack,
-                            )
-                        } else {
-                            FocusStackScreen(
-                                cameraState = state,
-                                focusState = focusState,
-                                onConnectPreferred = viewModel::connectPreferredDevice,
-                                onSelectViewport = viewModel::setFocusViewportMode,
-                                onToggleLiveView = viewModel::toggleFocusLiveView,
-                                onJogFocus = viewModel::jogFocus,
-                                onResetSteps = viewModel::resetFocusSteps,
-                                onMarkPointA = viewModel::markFocusPointA,
-                                onMarkPointB = viewModel::markFocusPointB,
-                                onSelectRangeMode = viewModel::setFocusRangeMode,
-                                onSelectStepDirection = viewModel::setFocusStepDirection,
-                                onSetStepSize = viewModel::setFocusStepSize,
-                                onSetFrameCount = viewModel::setFocusFrameCount,
-                                onSetSettleDelayMs = viewModel::setFocusSettleDelayMs,
-                                onSetAlignEnabled = viewModel::setFocusAlignEnabled,
-                                onSetBacklashCompensation = viewModel::setFocusBacklashCompensation,
-                                onSetDownloadRawDuringSweep = viewModel::setFocusDownloadRawDuringSweep,
-                                onStartStacking = viewModel::startFocusStacking,
-                                onStopStacking = viewModel::stopFocusStacking,
-                                onSavePreviewJpeg = viewModel::saveFocusPreviewJpeg,
-                                onRunFullResRefine = viewModel::runFocusFullResRefine,
-                            )
+                        }
+                        AnimatedContent(
+                            targetState = selectedTab,
+                            transitionSpec = {
+                                // Fade-through with a slight lift, the direction following the tab order.
+                                val forward = targetState > initialState
+                                (fadeIn(tween(240, delayMillis = 60)) + slideInHorizontally(tween(300)) { if (forward) it / 12 else -it / 12 })
+                                    .togetherWith(fadeOut(tween(120)))
+                            },
+                            label = "tabs",
+                            modifier = Modifier.weight(1f).fillMaxHeight(),
+                        ) { tab ->
+                            when (tab) {
+                                TAB_CAMERA -> if (state.connectionState == CameraConnectionState.CONNECTED) {
+                                    CameraScreen(state = state, actions = cameraActions)
+                                } else {
+                                    ConnectScreen(
+                                        state = state,
+                                        onConnectPreferred = viewModel::connectPreferredDevice,
+                                        onConnectDevice = viewModel::requestOrConnect,
+                                        onRefreshUsb = viewModel::refreshUsbDevices,
+                                    )
+                                }
+                                TAB_ASTRO -> AstroStackScreen(
+                                    cameraState = state,
+                                    astroState = astroState,
+                                    onStartLiveInterval = { sec, total -> viewModel.startInterval(sec, total, astroLive = true) },
+                                    onStopInterval = viewModel::stopInterval,
+                                    onImportFromCamera = viewModel::importAstroFromCamera,
+                                    onImportFiles = viewModel::importAstroFiles,
+                                    onSetStackMode = viewModel::setAstroStackMode,
+                                    onSetAlignmentMode = viewModel::setAstroAlignmentMode,
+                                    onSetBlendMode = viewModel::setAstroBlendMode,
+                                    onSetDemosaicMode = viewModel::setAstroDemosaicMode,
+                                    onSetFrameAccepted = viewModel::setAstroFrameAccepted,
+                                    onExport = viewModel::exportAstroStack,
+                                    onReset = viewModel::resetAstroStack,
+                                )
+                                TAB_DEVICE -> DeviceScreen(state = state, actions = deviceActions)
+                                else -> FocusStackScreen(
+                                    cameraState = state,
+                                    focusState = focusState,
+                                    onConnectPreferred = viewModel::connectPreferredDevice,
+                                    onSelectViewport = viewModel::setFocusViewportMode,
+                                    onToggleLiveView = viewModel::toggleFocusLiveView,
+                                    onJogFocus = viewModel::jogFocus,
+                                    onResetSteps = viewModel::resetFocusSteps,
+                                    onMarkPointA = viewModel::markFocusPointA,
+                                    onMarkPointB = viewModel::markFocusPointB,
+                                    onSelectRangeMode = viewModel::setFocusRangeMode,
+                                    onSelectStepDirection = viewModel::setFocusStepDirection,
+                                    onSetStepSize = viewModel::setFocusStepSize,
+                                    onSetFrameCount = viewModel::setFocusFrameCount,
+                                    onSetSettleDelayMs = viewModel::setFocusSettleDelayMs,
+                                    onSetAlignEnabled = viewModel::setFocusAlignEnabled,
+                                    onSetBacklashCompensation = viewModel::setFocusBacklashCompensation,
+                                    onSetDownloadRawDuringSweep = viewModel::setFocusDownloadRawDuringSweep,
+                                    onStartStacking = viewModel::startFocusStacking,
+                                    onStopStacking = viewModel::stopFocusStacking,
+                                    onSavePreviewJpeg = viewModel::saveFocusPreviewJpeg,
+                                    onRunFullResRefine = viewModel::runFocusFullResRefine,
+                                )
+                            }
                         }
                     }
                 }
@@ -239,40 +304,52 @@ class MainActivity : ComponentActivity() {
 private const val TAB_CAMERA = 0
 private const val TAB_FOCUS = 1
 private const val TAB_ASTRO = 2
+private const val TAB_DEVICE = 3
+
+private data class AppTab(val id: Int, val label: String, val icon: ImageVector)
+
+private val APP_TABS = listOf(
+    AppTab(TAB_CAMERA, "拍摄", Icons.Default.CameraAlt),
+    AppTab(TAB_FOCUS, "景深合成", Icons.Default.Layers),
+    AppTab(TAB_ASTRO, "星空叠加", Icons.Default.AutoAwesome),
+    AppTab(TAB_DEVICE, "设备", Icons.Default.Tune),
+)
 
 /** The one long-running camera task, if any (they are mutually exclusive), and the tab that owns it. */
 private data class RunningTask(
     val tab: Int,
     val color: Color,
-    val label: (nowMs: Long) -> String,
-)
+    val name: String,
+    val progress: (nowMs: Long) -> String,
+) {
+    fun label(nowMs: Long): String = "$name ${progress(nowMs)}"
+}
 
 private fun runningTask(state: ProbeUiState, focus: FocusStackUiState): RunningTask? {
-    val red = Color(0xFFFF4D4F)
-    val amber = Color(0xFFFFB547)
+    val red = Palette.Danger
+    val amber = Palette.Accent
     return when {
-        state.bulbActive -> RunningTask(TAB_CAMERA, red) {
+        state.bulbActive -> RunningTask(TAB_CAMERA, red, "B 门") {
             val target = state.bulbTargetSeconds?.let { " / ${formatElapsedSeconds(it)}" } ?: ""
-            "B 门 ${formatElapsedSeconds(state.bulbElapsedSec)}$target"
+            "${formatElapsedSeconds(state.bulbElapsedSec)}$target"
         }
-        state.intervalActive -> RunningTask(if (state.intervalAstroLive) TAB_ASTRO else TAB_CAMERA, amber) {
+        state.intervalActive -> RunningTask(
+            tab = if (state.intervalAstroLive) TAB_ASTRO else TAB_CAMERA,
+            color = amber,
+            name = if (state.intervalAstroLive) "边拍边叠" else "间隔",
+        ) {
             val total = if (state.intervalTotalShots > 0) "${state.intervalTotalShots}" else "∞"
-            val name = if (state.intervalAstroLive) "边拍边叠" else "间隔"
-            if (state.intervalReconnecting) {
-                "$name · 重连中"
-            } else {
-                "$name ${state.intervalCompletedShots}/$total"
-            }
+            if (state.intervalReconnecting) "重连中" else "${state.intervalCompletedShots}/$total"
         }
-        state.movieRecording -> RunningTask(TAB_CAMERA, red) { now ->
+        state.movieRecording -> RunningTask(TAB_CAMERA, red, "录像") { now ->
             val start = state.movieStartEpochMs ?: now
-            "录像 ${formatElapsedSeconds(((now - start) / 1000L).toInt())}"
+            formatElapsedSeconds(((now - start) / 1000L).toInt())
         }
-        focus.isRunning -> RunningTask(TAB_FOCUS, amber) {
-            "景深合成 ${focus.capturedCount}/${focus.targetTotalFrames}"
+        focus.isRunning -> RunningTask(TAB_FOCUS, amber, "景深合成") {
+            "${focus.capturedCount}/${focus.targetTotalFrames}"
         }
-        focus.isRefiningFullRes -> RunningTask(TAB_FOCUS, amber) {
-            "精合成 ${focus.refineProgressCurrent}/${focus.refineProgressTotal}"
+        focus.isRefiningFullRes -> RunningTask(TAB_FOCUS, amber, "精合成") {
+            "${focus.refineProgressCurrent}/${focus.refineProgressTotal}"
         }
         else -> null
     }
@@ -283,7 +360,7 @@ private fun TaskCapsule(task: RunningTask, nowMs: Long, onClick: () -> Unit) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .background(Color(0xFF0D0F12))
+            .background(Palette.Background)
             .statusBarsPadding()
             .padding(vertical = 6.dp),
         horizontalArrangement = Arrangement.Center,
@@ -305,8 +382,60 @@ private fun TaskCapsule(task: RunningTask, nowMs: Long, onClick: () -> Unit) {
                 fontFamily = FontFamily.Monospace,
             )
             Spacer(Modifier.width(8.dp))
-            Text("点按返回", color = Color(0xFF8A93A0), fontSize = 12.sp)
+            Text("点按返回", color = Palette.TextSecondary, fontSize = 12.sp)
         }
+    }
+}
+
+@Composable
+private fun AppNavigationRail(
+    selectedTab: Int,
+    onSelect: (Int) -> Unit,
+    task: RunningTask?,
+    nowMs: Long,
+) {
+    NavigationRail(
+        containerColor = Palette.Surface,
+        modifier = Modifier.fillMaxHeight(),
+        header = {
+            if (task != null) {
+                // Same role as the portrait capsule, stacked to fit the 80dp rail.
+                Column(
+                    modifier = Modifier
+                        .padding(top = 8.dp)
+                        .width(68.dp)
+                        .background(task.color.copy(alpha = 0.16f), RoundedCornerShape(12.dp))
+                        .clickable { onSelect(task.tab) }
+                        .padding(vertical = 8.dp, horizontal = 4.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.size(6.dp).background(task.color, CircleShape))
+                        Spacer(Modifier.width(4.dp))
+                        Text(task.name, color = task.color, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                    }
+                    Text(
+                        text = task.progress(nowMs),
+                        color = task.color,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                    )
+                }
+            }
+        },
+    ) {
+        Spacer(Modifier.weight(1f))
+        APP_TABS.forEach { tab ->
+            NavigationRailItem(
+                selected = selectedTab == tab.id,
+                onClick = { onSelect(tab.id) },
+                icon = { Icon(tab.icon, contentDescription = tab.label) },
+                label = { Text(tab.label) },
+            )
+        }
+        Spacer(Modifier.weight(1f))
     }
 }
 
@@ -336,7 +465,7 @@ private fun DisconnectConfirmDialog(
         text = { Text(consequence ?: "断开后需要重新授权连接才能继续遥控。") },
         confirmButton = {
             TextButton(onClick = onConfirm) {
-                Text("断开", color = if (consequence != null) Color(0xFFFF6B6D) else Color.Unspecified)
+                Text("断开", color = Palette.Danger)
             }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },

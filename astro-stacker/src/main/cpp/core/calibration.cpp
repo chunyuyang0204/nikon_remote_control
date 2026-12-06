@@ -218,7 +218,8 @@ bool calibrate_light_bayer(const BayerImageU16& light,
                            const MasterCalibration& cal,
                            BayerImageF32& out,
                            std::string& err,
-                           int max_threads) {
+                           int max_threads,
+                           bool subtract_embedded_black) {
     if (light.empty()) {
         err = "Empty light frame passed to calibrate_light_bayer";
         return false;
@@ -249,14 +250,23 @@ bool calibrate_light_bayer(const BayerImageU16& light,
     const float* flat_ptr = flat ? flat->data.data() : nullptr;
     const uint16_t* src_ptr = light.data.data();
     float* dst_ptr = out.data.data();
+    const bool use_embedded_black = (sub_ptr == nullptr) && subtract_embedded_black;
 
     parallel_for_rows(h, max_threads, [&](int y0, int y1) {
         for (int r = y0; r < y1; ++r) {
             const size_t row_off = static_cast<size_t>(r) * static_cast<size_t>(w);
+            const float row_blk[2] = {
+                light.black_level[(r & 1) << 1],
+                light.black_level[((r & 1) << 1) | 1],
+            };
             for (int c = 0; c < w; ++c) {
                 const size_t idx = row_off + static_cast<size_t>(c);
                 float v = static_cast<float>(src_ptr[idx]);
-                if (sub_ptr) v -= sub_ptr[idx];
+                if (sub_ptr) {
+                    v -= sub_ptr[idx];
+                } else if (use_embedded_black) {
+                    v -= row_blk[c & 1];
+                }
                 if (flat_ptr) v /= std::max(0.1f, flat_ptr[idx]);
                 dst_ptr[idx] = v;  // Preserve signed float32!
             }

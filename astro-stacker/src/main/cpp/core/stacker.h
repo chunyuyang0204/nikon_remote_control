@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/calibration.h"
+#include "core/registration.h"
 #include "core/types.h"
 #include <cstdint>
 #include <functional>
@@ -57,8 +58,11 @@ public:
     int ref_width() const { return ref_width_; }
     int ref_height() const { return ref_height_; }
     int accepted_count() const;
+    AlignmentMode resolved_alignment_mode() const;
 
 private:
+    void apply_camera_wb_if_enabled(const BayerImageU16& raw_bayer, RgbImageF32& rgb) const;
+
     bool prepare_aligned_frame(const BayerImageU16& raw_bayer,
                                const Affine2D& to_ref,
                                const float bg_delta[3],
@@ -76,6 +80,7 @@ private:
     int ref_width_ = 0;
     int ref_height_ = 0;
     std::vector<Star> ref_stars_;
+    ImagePyramidRef ref_pyramid_;
     float ref_bg_[3] = {0.0f, 0.0f, 0.0f};
 
     std::vector<FrameManifestEntry> manifest_;

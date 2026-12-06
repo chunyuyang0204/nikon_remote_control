@@ -102,6 +102,15 @@ bool decode_raw_bayer(const std::string& path,
     for (int i = 0; i < 4; ++i) {
         meta.black_level[i] = static_cast<float>(raw.imgdata.color.black + raw.imgdata.color.cblack[i]);
         meta.wb_multipliers[i] = raw.imgdata.color.cam_mul[i];
+        out.wb_multipliers[i] = raw.imgdata.color.cam_mul[i];
+    }
+    for (int r = 0; r < 2; ++r) {
+        for (int c = 0; c < 2; ++c) {
+            const int color_idx = raw.COLOR(r, c);
+            const int ph = (r << 1) | c;
+            const unsigned cblk = (color_idx >= 0 && color_idx < 4) ? raw.imgdata.color.cblack[color_idx] : 0u;
+            out.black_level[ph] = static_cast<float>(raw.imgdata.color.black + cblk);
+        }
     }
     meta.white_level = static_cast<float>(white_u16);
     meta.iso = raw.imgdata.other.iso_speed;

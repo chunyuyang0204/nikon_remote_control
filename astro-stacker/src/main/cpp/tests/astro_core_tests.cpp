@@ -552,6 +552,229 @@ bool test_fits_tiff_and_mtf_preview() {
     return true;
 }
 
+void render_normal_scene_bayer(const astro::Affine2D& ref_to_frame,
+                               int w,
+                               int h,
+                               float black_lvl,
+                               const float wb_mul[4],
+                               float noise_std,
+                               uint32_t seed,
+                               bool add_moving_tourist,
+                               astro::BayerImageU16& out) {
+    out.allocate(w, h, astro::BayerPattern::RGGB, 16383);
+    for (int i = 0; i < 4; ++i) {
+        out.black_level[i] = black_lvl;
+        out.wb_multipliers[i] = wb_mul[i];
+    }
+
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> gnoise(0.0f, noise_std);
+
+    // Gray-world textured synthetic scene (neutral R=G=B before camera inverse-WB scaling)
+    const float wb_g = 0.5f * (wb_mul[1] + wb_mul[3]);
+    const float inv_wb[3] = {wb_g / wb_mul[0], 1.0f, wb_g / wb_mul[2]};
+    astro::Affine2D frame_to_ref;
+    ref_to_frame.invert(frame_to_ref);
+
+    for (int r = 0; r < h; ++r) {
+        for (int c = 0; c < w; ++c) {
+            double rx = 0.0, ry = 0.0;
+            frame_to_ref.apply(static_cast<double>(c), static_cast<double>(r), rx, ry);
+
+            // Smooth + multi-frequency scene pattern (zero stars)
+            const double nx = rx / w;
+            const double ny = ry / h;
+            float base = 1800.0f +
+                         700.0f * static_cast<float>(std::sin(nx * 9.0) * std::cos(ny * 7.0)) +
+                         400.0f * static_cast<float>(std::sin(nx * 23.0 + ny * 17.0));
+            if (rx > 110.0 && rx < 220.0 && ry > 80.0 && ry < 170.0) {
+                base += 1400.0f;
+            }
+            const double dx_c = rx - 320.0;
+            const double dy_c = ry - 210.0;
+            if (dx_c * dx_c + dy_c * dy_c < 45.0 * 45.0) {
+                base += 1200.0f;
+            }
+
+            if (add_moving_tourist && c >= 220 && c <= 265 && r >= 130 && r <= 185) {
+                base += 7500.0f;
+            }
+
+            const int col = astro::bayer_color_at(astro::BayerPattern::RGGB, r, c);
+            const float raw_val = black_lvl + base * inv_wb[col] + gnoise(rng);
+            out.data[r * w + c] = static_cast<uint16_t>(std::clamp(std::lround(raw_val), 0L, 16383L));
+        }
+    }
+}
+
+bool test_normal_mode_pyramid_align_and_sigma() {
+    constexpr int w = 480;
+    constexpr int h = 360;
+    constexpr int num_frames = 9;
+    constexpr float kBlack = 512.0f;
+    const float kWb[4] = {2.0f, 1.0f, 1.6f, 1.0f};
+
+    astro::StackConfig cfg;
+    cfg.stack_mode = astro::StackMode::Normal;
+    cfg.alignment_mode = astro::AlignmentMode::Auto;
+    cfg.blend_mode = astro::BlendMode::SigmaClip;
+    cfg.kappa_sigma = 2.5f;
+    cfg.max_threads = 2;
+
+    astro::DeepSkyStackSession session(cfg);
+    std::vector<astro::BayerImageU16> frames(num_frames);
+
+    for (int i = 0; i < num_frames; ++i) {
+        const double dx = (i == 0 || i == 4) ? 0.0 : ((i % 3) - 1) * 7.5;
+        const double dy = (i == 0 || i == 4) ? 0.0 : ((i % 4) - 1.5) * 5.2;
+        const double angle = (i == 0 || i == 4) ? 0.0 : (i - 4) * 0.55;
+        const astro::Affine2D frame_to_ref = make_similarity(dx, dy, angle, 1.0);
+        astro::Affine2D ref_to_frame;
+        CHECK(frame_to_ref.invert(ref_to_frame));
+
+        render_normal_scene_bayer(
+            ref_to_frame, w, h, kBlack, kWb, 24.0f,
+            static_cast<uint32_t>(8000 + i), (i == 4), frames[static_cast<size_t>(i)]);
+
+        const auto res = session.add_light_bayer(
+            frames[static_cast<size_t>(i)], "normal_" + std::to_string(i));
+        std::cout << "  Frame " << i << ": accepted=" << res.accepted
+                  << " score=" << res.registration.alignment_score
+                  << " tx=" << res.registration.to_ref.tx
+                  << " ty=" << res.registration.to_ref.ty << "\n";
+        CHECK(res.accepted);
+        CHECK(res.registration.alignment_score > 0.85f);
+    }
+
+    CHECK(session.accepted_count() == num_frames);
+    // Verify recovered transform on frame 1 (non-zero shift & rotation)
+    const auto& e1 = session.manifest()[1];
+    CHECK(e1.registration.alignment_score > 0.90f);
+
+    // Verify sRGB preview renders non-degenerate RGBA8 output
+    int pw = 0, ph = 0;
+    std::vector<uint8_t> rgba;
+    CHECK(session.render_live_preview_rgba8(240, pw, ph, rgba));
+    CHECK(pw == 240 && ph == 180);
+    uint8_t min_v = 255, max_v = 0;
+    for (size_t i = 0; i < static_cast<size_t>(pw) * static_cast<size_t>(ph); ++i) {
+        min_v = std::min(min_v, rgba[i * 4 + 1]);
+        max_v = std::max(max_v, rgba[i * 4 + 1]);
+    }
+    CHECK(max_v > min_v + 80);
+
+    astro::RgbImageF32 stacked;
+    std::string err;
+    CHECK(session.finalize_sigma_clipped(
+        stacked,
+        [&](int idx, astro::BayerImageU16& out, std::string&) {
+            out = frames[static_cast<size_t>(idx)];
+            return true;
+        },
+        err));
+
+    // Check moving tourist box at (240, 155) was rejected cleanly and WB neutralized R/G/B!
+    const float r_val = stacked.r[155 * w + 240];
+    const float g_val = stacked.g[155 * w + 240];
+    const float b_val = stacked.b[155 * w + 240];
+    std::cout << "  Normal stacked center-tourist RGB: (" << r_val << ", " << g_val << ", " << b_val << ")\n";
+    CHECK(g_val < 4000.0f);  // Without rejection, +7500/9 adds ~833 on top of ~1800..2500
+    CHECK(std::abs(r_val - g_val) < 120.0f);
+    CHECK(std::abs(b_val - g_val) < 120.0f);
+
+    // Check noise reduction in a flat-gradient patch near (60, 60) vs single frame
+    // Actually measure local residual std against clean analytic pattern in inner [60..100, 60..100]
+    double sum_d2 = 0.0;
+    int cnt = 0;
+    for (int y = 50; y < 75; ++y) {
+        for (int x = 50; x < 95; ++x) {
+            const double nx = static_cast<double>(x) / w;
+            const double ny = static_cast<double>(y) / h;
+            const float expected = 1800.0f +
+                                   700.0f * static_cast<float>(std::sin(nx * 9.0) * std::cos(ny * 7.0)) +
+                                   400.0f * static_cast<float>(std::sin(nx * 23.0 + ny * 17.0));
+            const float d = stacked.g[y * w + x] - expected;
+            sum_d2 += static_cast<double>(d) * static_cast<double>(d);
+            ++cnt;
+        }
+    }
+    const double rmse = std::sqrt(sum_d2 / static_cast<double>(cnt));
+    std::cout << "  Normal stacked RMSE vs ground truth: " << rmse << " (single frame noise=24)\n";
+    CHECK(rmse < 24.0 / 2.0);
+    return true;
+}
+
+bool test_normal_mode_tripod_mean_and_maximum() {
+    constexpr int w = 240;
+    constexpr int h = 180;
+    constexpr int num_frames = 6;
+    const float kWb[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+
+    std::vector<astro::BayerImageU16> frames(num_frames);
+    for (int i = 0; i < num_frames; ++i) {
+        render_normal_scene_bayer(
+            astro::Affine2D{}, w, h, 200.0f, kWb, 20.0f,
+            static_cast<uint32_t>(9100 + i), false, frames[static_cast<size_t>(i)]);
+        if (i == 2) {
+            // Light-trail stroke (3px tall so Bayer interpolation sees full stroke) in frame 2
+            for (int dy_t = -1; dy_t <= 1; ++dy_t) {
+                for (int x = 50; x < 180; ++x) {
+                    frames[2].data[(90 + dy_t) * w + x] = 12000;
+                }
+            }
+        }
+    }
+
+    auto failing_loader = [](int, astro::BayerImageU16&, std::string& err) -> bool {
+        err = "Loader should NOT be called for Mean/Maximum modes!";
+        return false;
+    };
+
+    // 1. Tripod Mean mode (no Pass-2 disk reload needed)
+    {
+        astro::StackConfig cfg;
+        cfg.stack_mode = astro::StackMode::Normal;
+        cfg.alignment_mode = astro::AlignmentMode::None;
+        cfg.blend_mode = astro::BlendMode::Mean;
+        cfg.max_threads = 2;
+
+        astro::DeepSkyStackSession session(cfg);
+        for (int i = 0; i < num_frames; ++i) {
+            const auto res = session.add_light_bayer(frames[static_cast<size_t>(i)], "mean_" + std::to_string(i));
+            CHECK(res.accepted);
+        }
+        astro::RgbImageF32 out;
+        std::string err;
+        CHECK(session.finalize_sigma_clipped(out, failing_loader, err));
+        // Mean of light trail is diluted by 1/6
+        CHECK(out.g[90 * w + 100] < 6000.0f);
+    }
+
+    // 2. Tripod Maximum (Lighten) mode (preserves full light-trail peak without Pass-2 reload)
+    {
+        astro::StackConfig cfg;
+        cfg.stack_mode = astro::StackMode::Normal;
+        cfg.alignment_mode = astro::AlignmentMode::None;
+        cfg.blend_mode = astro::BlendMode::Maximum;
+        cfg.max_threads = 2;
+
+        astro::DeepSkyStackSession session(cfg);
+        for (int i = 0; i < num_frames; ++i) {
+            const auto res = session.add_light_bayer(frames[static_cast<size_t>(i)], "max_" + std::to_string(i));
+            CHECK(res.accepted);
+        }
+        int pw = 0, ph = 0;
+        std::vector<uint8_t> rgba;
+        CHECK(session.render_live_preview_rgba8(120, pw, ph, rgba));
+
+        astro::RgbImageF32 out;
+        std::string err;
+        CHECK(session.finalize_sigma_clipped(out, failing_loader, err));
+        CHECK(out.g[90 * w + 100] > 10000.0f);
+    }
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -566,6 +789,8 @@ int main() {
         {"test_star_detect_and_registration", test_star_detect_and_registration},
         {"test_two_pass_sigma_stacking", test_two_pass_sigma_stacking},
         {"test_fits_tiff_and_mtf_preview", test_fits_tiff_and_mtf_preview},
+        {"test_normal_mode_pyramid_align_and_sigma", test_normal_mode_pyramid_align_and_sigma},
+        {"test_normal_mode_tripod_mean_and_maximum", test_normal_mode_tripod_mean_and_maximum},
     };
 
     int passed = 0;

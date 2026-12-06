@@ -11,7 +11,10 @@ import com.nikonremote.app.focus.FocusStackUiState
 import com.nikonremote.app.focus.FocusViewportMode
 import com.nikonremote.app.host.CameraHostManager
 import com.nikonremote.app.wear.ConnectedWatchNode
+import com.nikonremote.astro.AlignmentMode
+import com.nikonremote.astro.BlendMode
 import com.nikonremote.astro.DemosaicMode
+import com.nikonremote.astro.StackMode
 import com.nikonremote.ptp.FocusDriveDirection
 import com.nikonremote.ptp.NikonQuirkProfile
 import com.nikonremote.shared.model.CameraConnectionState
@@ -94,6 +97,8 @@ class ProbeViewModel(application: Application) : AndroidViewModel(application) {
 
     fun stepProperty(propertyId: CameraPropertyId, delta: Int) = hostManager.stepProperty(propertyId, delta)
 
+    fun setProperty(propertyId: CameraPropertyId, rawValue: Long) = hostManager.setPropertyDebounced(propertyId, rawValue)
+
     fun triggerAf() = hostManager.triggerAf()
 
     fun capturePhoto(withAf: Boolean) = hostManager.capturePhoto(withAf)
@@ -146,6 +151,9 @@ class ProbeViewModel(application: Application) : AndroidViewModel(application) {
     fun runFocusFullResRefine() = hostManager.focusController.runFullResolutionRefine()
 
     // Astro stacking controls
+    fun setAstroStackMode(mode: StackMode) = hostManager.astroController.setStackMode(mode)
+    fun setAstroAlignmentMode(mode: AlignmentMode) = hostManager.astroController.setAlignmentMode(mode)
+    fun setAstroBlendMode(mode: BlendMode) = hostManager.astroController.setBlendMode(mode)
     fun setAstroDemosaicMode(mode: DemosaicMode) = hostManager.astroController.setDemosaicMode(mode)
     fun importAstroFromCamera(count: Int) = hostManager.astroController.importRecentFromCamera(count)
     fun importAstroFiles(uris: List<Uri>) = hostManager.astroController.importFiles(uris)

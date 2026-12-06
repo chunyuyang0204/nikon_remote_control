@@ -318,7 +318,449 @@ FrameRegistration register_stars_affine(const std::vector<Star>& ref_stars,
     reg.success = (best_inliers >= std::min(4, cfg.min_stars)) && (best_rms <= cfg.max_rms_px);
     reg.inlier_count = best_inliers;
     reg.rms_error_px = best_rms;
+    reg.alignment_score = reg.success ? 1.0f : 0.0f;
     reg.to_ref = best_aff;
+    return reg;
+}
+
+namespace {
+
+std::vector<float> downsample_box(const std::vector<float>& src, int sw, int sh, int dw, int dh) {
+    std::vector<float> dst(static_cast<size_t>(dw) * static_cast<size_t>(dh), 0.0f);
+    const double sx = static_cast<double>(sw) / static_cast<double>(dw);
+    const double sy = static_cast<double>(sh) / static_cast<double>(dh);
+    for (int y = 0; y < dh; ++y) {
+        const int y0 = std::min(sh - 1, static_cast<int>(y * sy));
+        const int y1 = std::min(sh, std::max(y0 + 1, static_cast<int>((y + 1) * sy)));
+        for (int x = 0; x < dw; ++x) {
+            const int x0 = std::min(sw - 1, static_cast<int>(x * sx));
+            const int x1 = std::min(sw, std::max(x0 + 1, static_cast<int>((x + 1) * sx)));
+            double sum = 0.0;
+            int cnt = 0;
+            for (int iy = y0; iy < y1; ++iy) {
+                const size_t row = static_cast<size_t>(iy) * static_cast<size_t>(sw);
+                for (int ix = x0; ix < x1; ++ix) {
+                    sum += src[row + static_cast<size_t>(ix)];
+                    ++cnt;
+                }
+            }
+            dst[static_cast<size_t>(y) * static_cast<size_t>(dw) + static_cast<size_t>(x)] =
+                static_cast<float>(sum / static_cast<double>(std::max(1, cnt)));
+        }
+    }
+    return dst;
+}
+
+void normalize_zero_mean_unit_std(std::vector<float>& buf) {
+    if (buf.empty()) return;
+    double sum = 0.0;
+    for (float v : buf) sum += v;
+    const double mean = sum / static_cast<double>(buf.size());
+    double var = 0.0;
+    for (float v : buf) {
+        const double d = v - mean;
+        var += d * d;
+    }
+    const double std_dev = std::max(1e-3, std::sqrt(var / static_cast<double>(buf.size())));
+    const float inv_std = static_cast<float>(1.0 / std_dev);
+    const float mean_f = static_cast<float>(mean);
+    for (float& v : buf) {
+        v = (v - mean_f) * inv_std;
+    }
+}
+
+inline bool sample_bilinear(const PyramidLevel& lvl, double x, double y, float& out_val) {
+    if (x < 0.0 || y < 0.0 || x > static_cast<double>(lvl.width - 1) ||
+        y > static_cast<double>(lvl.height - 1)) {
+        return false;
+    }
+    const int x0 = std::min(lvl.width - 2, static_cast<int>(x));
+    const int y0 = std::min(lvl.height - 2, static_cast<int>(y));
+    const float fx = static_cast<float>(x - x0);
+    const float fy = static_cast<float>(y - y0);
+    const size_t i00 = static_cast<size_t>(y0) * static_cast<size_t>(lvl.width) + static_cast<size_t>(x0);
+    const size_t i10 = i00 + 1;
+    const size_t i01 = i00 + static_cast<size_t>(lvl.width);
+    const size_t i11 = i01 + 1;
+    out_val = (1.0f - fx) * (1.0f - fy) * lvl.norm_gray[i00] +
+              fx * (1.0f - fy) * lvl.norm_gray[i10] +
+              (1.0f - fx) * fy * lvl.norm_gray[i01] +
+              fx * fy * lvl.norm_gray[i11];
+    return true;
+}
+
+float eval_zncc_rigid(const PyramidLevel& ref_lvl,
+                      const PyramidLevel& frm_lvl,
+                      double tx,
+                      double ty,
+                      double theta,
+                      int stride) {
+    const int w = ref_lvl.width;
+    const int h = ref_lvl.height;
+    const double cx = w * 0.5;
+    const double cy = h * 0.5;
+    const double c = std::cos(theta);
+    const double s = std::sin(theta);
+
+    const int margin_x = std::max(2, w / 10);
+    const int margin_y = std::max(2, h / 10);
+
+    double sr = 0.0, sf = 0.0, srr = 0.0, sff = 0.0, srf = 0.0;
+    int cnt = 0;
+    for (int ry = margin_y; ry < h - margin_y; ry += stride) {
+        const double uy = ry - cy - ty;
+        const size_t rrow = static_cast<size_t>(ry) * static_cast<size_t>(w);
+        for (int rx = margin_x; rx < w - margin_x; rx += stride) {
+            const double ux = rx - cx - tx;
+            const double fx = cx + c * ux + s * uy;
+            const double fy = cy - s * ux + c * uy;
+            float fv = 0.0f;
+            if (!sample_bilinear(frm_lvl, fx, fy, fv)) continue;
+            const float rv = ref_lvl.norm_gray[rrow + static_cast<size_t>(rx)];
+            sr += rv;
+            sf += fv;
+            srr += static_cast<double>(rv) * static_cast<double>(rv);
+            sff += static_cast<double>(fv) * static_cast<double>(fv);
+            srf += static_cast<double>(rv) * static_cast<double>(fv);
+            ++cnt;
+        }
+    }
+    if (cnt < 16) return -1.0f;
+    const double inv_n = 1.0 / static_cast<double>(cnt);
+    const double mr = sr * inv_n;
+    const double mf = sf * inv_n;
+    const double vr = std::max(0.0, srr * inv_n - mr * mr);
+    const double vf = std::max(0.0, sff * inv_n - mf * mf);
+    const double denom = std::sqrt(vr * vf);
+    if (denom < 1e-6) return 0.0f;
+    return static_cast<float>((srf * inv_n - mr * mf) / denom);
+}
+
+float eval_robust_zncc_rigid(const PyramidLevel& ref_lvl,
+                             const PyramidLevel& frm_lvl,
+                             double tx,
+                             double ty,
+                             double theta,
+                             int stride) {
+    const int w = ref_lvl.width;
+    const int h = ref_lvl.height;
+    const double cx = w * 0.5;
+    const double cy = h * 0.5;
+    const double c = std::cos(theta);
+    const double s = std::sin(theta);
+
+    const int margin_x = std::max(2, w / 10);
+    const int margin_y = std::max(2, h / 10);
+
+    struct Sample {
+        float r;
+        float f;
+        float diff2;
+    };
+    std::vector<Sample> samples;
+    samples.reserve(static_cast<size_t>((w / stride) * (h / stride)));
+
+    for (int ry = margin_y; ry < h - margin_y; ry += stride) {
+        const double uy = ry - cy - ty;
+        const size_t rrow = static_cast<size_t>(ry) * static_cast<size_t>(w);
+        for (int rx = margin_x; rx < w - margin_x; rx += stride) {
+            const double ux = rx - cx - tx;
+            const double fx = cx + c * ux + s * uy;
+            const double fy = cy - s * ux + c * uy;
+            float fv = 0.0f;
+            if (!sample_bilinear(frm_lvl, fx, fy, fv)) continue;
+            const float rv = ref_lvl.norm_gray[rrow + static_cast<size_t>(rx)];
+            const float d = fv - rv;
+            samples.push_back(Sample{rv, fv, d * d});
+        }
+    }
+    if (samples.size() < 20u) return -1.0f;
+
+    const size_t keep_n = std::max<size_t>(16u, (samples.size() * 90u) / 100u);
+    std::nth_element(samples.begin(),
+                     samples.begin() + static_cast<std::ptrdiff_t>(keep_n - 1),
+                     samples.end(),
+                     [](const Sample& a, const Sample& b) { return a.diff2 < b.diff2; });
+
+    double sr = 0.0, sf = 0.0, srr = 0.0, sff = 0.0, srf = 0.0;
+    for (size_t i = 0; i < keep_n; ++i) {
+        const float rv = samples[i].r;
+        const float fv = samples[i].f;
+        sr += rv;
+        sf += fv;
+        srr += static_cast<double>(rv) * static_cast<double>(rv);
+        sff += static_cast<double>(fv) * static_cast<double>(fv);
+        srf += static_cast<double>(rv) * static_cast<double>(fv);
+    }
+    const double inv_n = 1.0 / static_cast<double>(keep_n);
+    const double mr = sr * inv_n;
+    const double mf = sf * inv_n;
+    const double vr = std::max(0.0, srr * inv_n - mr * mr);
+    const double vf = std::max(0.0, sff * inv_n - mf * mf);
+    const double denom = std::sqrt(vr * vf);
+    if (denom < 1e-6) return 0.0f;
+    return static_cast<float>((srf * inv_n - mr * mf) / denom);
+}
+
+void refine_rigid_gn(const PyramidLevel& ref_lvl,
+                     const PyramidLevel& frm_lvl,
+                     double& tx,
+                     double& ty,
+                     double& theta,
+                     int max_iters) {
+    const int w = ref_lvl.width;
+    const int h = ref_lvl.height;
+    if (w < 16 || h < 16) return;
+
+    const double cx = w * 0.5;
+    const double cy = h * 0.5;
+    const int margin_x = std::max(4, w / 10);
+    const int margin_y = std::max(4, h / 10);
+    const size_t area = static_cast<size_t>(w) * static_cast<size_t>(h);
+    const int stride = (area > 400000u) ? 3 : ((area > 100000u) ? 2 : 1);
+
+    for (int iter = 0; iter < max_iters; ++iter) {
+        const double c = std::cos(theta);
+        const double s = std::sin(theta);
+
+        double H[3][3] = {{1e-3, 0, 0}, {0, 1e-3, 0}, {0, 0, 1e-3}};
+        double g[3] = {0, 0, 0};
+        int used = 0;
+
+        for (int ry = margin_y; ry < h - margin_y; ry += stride) {
+            const double uy = ry - cy - ty;
+            const size_t rrow = static_cast<size_t>(ry) * static_cast<size_t>(w);
+            for (int rx = margin_x; rx < w - margin_x; rx += stride) {
+                const double ux = rx - cx - tx;
+                const double fx = cx + c * ux + s * uy;
+                const double fy = cy - s * ux + c * uy;
+
+                float fv = 0.0f, fx_p = 0.0f, fx_m = 0.0f, fy_p = 0.0f, fy_m = 0.0f;
+                if (!sample_bilinear(frm_lvl, fx, fy, fv) ||
+                    !sample_bilinear(frm_lvl, fx + 1.0, fy, fx_p) ||
+                    !sample_bilinear(frm_lvl, fx - 1.0, fy, fx_m) ||
+                    !sample_bilinear(frm_lvl, fx, fy + 1.0, fy_p) ||
+                    !sample_bilinear(frm_lvl, fx, fy - 1.0, fy_m)) {
+                    continue;
+                }
+
+                const double gx = 0.5 * static_cast<double>(fx_p - fx_m);
+                const double gy = 0.5 * static_cast<double>(fy_p - fy_m);
+                const double err = static_cast<double>(fv - ref_lvl.norm_gray[rrow + static_cast<size_t>(rx)]);
+                // Cauchy/Huber-like robust weight suppresses moving foreground objects
+                const double rw = 1.0 / (1.0 + (err * err) * 0.25);
+
+                const double j0 = gx * (-c) + gy * s;
+                const double j1 = gx * (-s) + gy * (-c);
+                const double j2 = gx * (fy - cy) - gy * (fx - cx);
+                const double J[3] = {j0, j1, j2};
+
+                for (int r = 0; r < 3; ++r) {
+                    for (int col = 0; col < 3; ++col) {
+                        H[r][col] += rw * J[r] * J[col];
+                    }
+                    g[r] -= rw * J[r] * err;
+                }
+                ++used;
+            }
+        }
+        if (used < 20) break;
+
+        double dp[3] = {0.0, 0.0, 0.0};
+        if (!solve_3x3(H, g, dp)) break;
+
+        // Clamp step to keep optimization stable
+        dp[0] = std::clamp(dp[0], -8.0, 8.0);
+        dp[1] = std::clamp(dp[1], -8.0, 8.0);
+        dp[2] = std::clamp(dp[2], -0.05, 0.05);
+
+        tx += dp[0];
+        ty += dp[1];
+        theta += dp[2];
+
+        if (std::abs(dp[0]) < 1e-3 && std::abs(dp[1]) < 1e-3 && std::abs(dp[2]) < 1e-5) {
+            break;
+        }
+    }
+}
+
+}  // namespace
+
+ImagePyramidRef build_image_pyramid(const RgbImageF32& rgb,
+                                    int max_work_edge,
+                                    int max_threads) {
+    ImagePyramidRef pyr;
+    if (rgb.empty()) return pyr;
+
+    pyr.full_width = rgb.width;
+    pyr.full_height = rgb.height;
+
+    const int long_edge = std::max(rgb.width, rgb.height);
+    int work_w = rgb.width;
+    int work_h = rgb.height;
+    if (long_edge > max_work_edge) {
+        const double sc = static_cast<double>(max_work_edge) / static_cast<double>(long_edge);
+        work_w = std::max(16, static_cast<int>(std::lround(rgb.width * sc)));
+        work_h = std::max(16, static_cast<int>(std::lround(rgb.height * sc)));
+    }
+
+    std::vector<float> work_gray(static_cast<size_t>(work_w) * static_cast<size_t>(work_h));
+    if (work_w == rgb.width && work_h == rgb.height) {
+        parallel_for_rows(work_h, max_threads, [&](int y0, int y1) {
+            for (int y = y0; y < y1; ++y) {
+                const size_t row = static_cast<size_t>(y) * static_cast<size_t>(work_w);
+                for (int x = 0; x < work_w; ++x) {
+                    const size_t idx = row + static_cast<size_t>(x);
+                    work_gray[idx] = 0.299f * rgb.r[idx] + 0.587f * rgb.g[idx] + 0.114f * rgb.b[idx];
+                }
+            }
+        });
+    } else {
+        const double sx = static_cast<double>(rgb.width) / static_cast<double>(work_w);
+        const double sy = static_cast<double>(rgb.height) / static_cast<double>(work_h);
+        parallel_for_rows(work_h, max_threads, [&](int y0, int y1) {
+            for (int y = y0; y < y1; ++y) {
+                const int sy0 = std::min(rgb.height - 1, static_cast<int>(y * sy));
+                const int sy1 = std::min(rgb.height, std::max(sy0 + 1, static_cast<int>((y + 1) * sy)));
+                for (int x = 0; x < work_w; ++x) {
+                    const int sx0 = std::min(rgb.width - 1, static_cast<int>(x * sx));
+                    const int sx1 = std::min(rgb.width, std::max(sx0 + 1, static_cast<int>((x + 1) * sx)));
+                    double sum = 0.0;
+                    int cnt = 0;
+                    for (int iy = sy0; iy < sy1; ++iy) {
+                        const size_t row = static_cast<size_t>(iy) * static_cast<size_t>(rgb.width);
+                        for (int ix = sx0; ix < sx1; ++ix) {
+                            const size_t idx = row + static_cast<size_t>(ix);
+                            sum += 0.299 * rgb.r[idx] + 0.587 * rgb.g[idx] + 0.114 * rgb.b[idx];
+                            ++cnt;
+                        }
+                    }
+                    work_gray[static_cast<size_t>(y) * static_cast<size_t>(work_w) + static_cast<size_t>(x)] =
+                        static_cast<float>(sum / static_cast<double>(std::max(1, cnt)));
+                }
+            }
+        });
+    }
+
+    std::vector<float> cur_raw = std::move(work_gray);
+    int cur_w = work_w;
+    int cur_h = work_h;
+
+    while (true) {
+        PyramidLevel lvl;
+        lvl.width = cur_w;
+        lvl.height = cur_h;
+        lvl.norm_gray = cur_raw;
+        normalize_zero_mean_unit_std(lvl.norm_gray);
+        pyr.levels.push_back(std::move(lvl));
+
+        if (std::max(cur_w, cur_h) <= 160 || std::min(cur_w, cur_h) <= 48) {
+            break;
+        }
+        const int next_w = std::max(24, cur_w / 2);
+        const int next_h = std::max(24, cur_h / 2);
+        cur_raw = downsample_box(cur_raw, cur_w, cur_h, next_w, next_h);
+        cur_w = next_w;
+        cur_h = next_h;
+    }
+
+    return pyr;
+}
+
+FrameRegistration register_image_pyramid(const ImagePyramidRef& ref_pyr,
+                                         const RgbImageF32& frame_rgb,
+                                         const StackConfig& cfg) {
+    FrameRegistration reg;
+    if (ref_pyr.empty() || frame_rgb.empty() ||
+        ref_pyr.full_width != frame_rgb.width || ref_pyr.full_height != frame_rgb.height) {
+        return reg;
+    }
+
+    const ImagePyramidRef frm_pyr = build_image_pyramid(frame_rgb, 1536, cfg.max_threads);
+    if (frm_pyr.levels.size() != ref_pyr.levels.size()) {
+        return reg;
+    }
+
+    const int num_levels = static_cast<int>(ref_pyr.levels.size());
+    const auto& coarsest_ref = ref_pyr.levels.back();
+    const auto& coarsest_frm = frm_pyr.levels.back();
+
+    // Coarse global translation search on coarsest level
+    const int max_shift = std::max(4, std::min(coarsest_ref.width, coarsest_ref.height) / 6);
+    double best_tx = 0.0;
+    double best_ty = 0.0;
+    float best_zncc = -2.0f;
+
+    for (int dy = -max_shift; dy <= max_shift; dy += 2) {
+        for (int dx = -max_shift; dx <= max_shift; dx += 2) {
+            const float z = eval_zncc_rigid(coarsest_ref, coarsest_frm, dx, dy, 0.0, 2);
+            if (z > best_zncc) {
+                best_zncc = z;
+                best_tx = dx;
+                best_ty = dy;
+            }
+        }
+    }
+    // 1-px local search around coarse best
+    const int cx0 = static_cast<int>(best_tx);
+    const int cy0 = static_cast<int>(best_ty);
+    for (int dy = cy0 - 2; dy <= cy0 + 2; ++dy) {
+        for (int dx = cx0 - 2; dx <= cx0 + 2; ++dx) {
+            const float z = eval_zncc_rigid(coarsest_ref, coarsest_frm, dx, dy, 0.0, 1);
+            if (z > best_zncc) {
+                best_zncc = z;
+                best_tx = dx;
+                best_ty = dy;
+            }
+        }
+    }
+
+    double tx = best_tx;
+    double ty = best_ty;
+    double theta = 0.0;
+
+    for (int l = num_levels - 1; l >= 0; --l) {
+        const auto& r_lvl = ref_pyr.levels[static_cast<size_t>(l)];
+        const auto& f_lvl = frm_pyr.levels[static_cast<size_t>(l)];
+        const int iters = (l == 0) ? 10 : 14;
+        refine_rigid_gn(r_lvl, f_lvl, tx, ty, theta, iters);
+
+        if (l > 0) {
+            const auto& next_lvl = ref_pyr.levels[static_cast<size_t>(l - 1)];
+            tx *= static_cast<double>(next_lvl.width) / static_cast<double>(r_lvl.width);
+            ty *= static_cast<double>(next_lvl.height) / static_cast<double>(r_lvl.height);
+        }
+    }
+
+    const int eval_stride = (ref_pyr.levels[0].width > 800) ? 3 : 2;
+    const float final_zncc = eval_robust_zncc_rigid(
+        ref_pyr.levels[0], frm_pyr.levels[0], tx, ty, theta, eval_stride);
+
+    // Map level-0 (tx, ty, theta) back to full-resolution Affine2D
+    const double scale_x = static_cast<double>(ref_pyr.full_width) /
+                           static_cast<double>(ref_pyr.levels[0].width);
+    const double scale_y = static_cast<double>(ref_pyr.full_height) /
+                           static_cast<double>(ref_pyr.levels[0].height);
+    const double tx_full_center = tx * scale_x;
+    const double ty_full_center = ty * scale_y;
+    const double full_cx = ref_pyr.full_width * 0.5;
+    const double full_cy = ref_pyr.full_height * 0.5;
+
+    const double c = std::cos(theta);
+    const double s = std::sin(theta);
+    Affine2D aff;
+    aff.a00 = c;
+    aff.a01 = -s;
+    aff.tx = tx_full_center + full_cx - (c * full_cx - s * full_cy);
+    aff.a10 = s;
+    aff.a11 = c;
+    aff.ty = ty_full_center + full_cy - (s * full_cx + c * full_cy);
+
+    reg.alignment_score = final_zncc;
+    reg.success = (final_zncc >= cfg.min_image_corr);
+    reg.inlier_count = reg.success ? 1 : 0;
+    reg.rms_error_px = 0.0f;
+    reg.to_ref = aff;
     return reg;
 }
 

@@ -13,12 +13,17 @@ class AstroModelsTest {
     fun `StackConfig round trips cleanly`() {
         val cfg = StackConfig(
             demosaicMode = DemosaicMode.SUPERPIXEL_BIN2,
+            stackMode = StackMode.NORMAL,
+            alignmentMode = AlignmentMode.IMAGE_PYRAMID,
+            blendMode = BlendMode.MEAN,
             kappaSigma = 2.8f,
             minStars = 12,
             maxFwhm = 9.5f,
             maxEccentricity = 0.65f,
             maxRmsPx = 1.5f,
             maxThreads = 4,
+            applyWhiteBalance = true,
+            minImageCorr = 0.65f,
         )
         val encoded = json.encodeToString(StackConfig.serializer(), cfg)
         val decoded = json.decodeFromString(StackConfig.serializer(), encoded)

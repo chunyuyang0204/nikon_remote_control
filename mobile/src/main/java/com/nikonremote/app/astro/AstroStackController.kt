@@ -7,10 +7,13 @@ import android.net.Uri
 import android.os.Environment
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import com.nikonremote.astro.AlignmentMode
 import com.nikonremote.astro.AstroStackerSession
+import com.nikonremote.astro.BlendMode
 import com.nikonremote.astro.DemosaicMode
 import com.nikonremote.astro.FrameResult
 import com.nikonremote.astro.StackConfig
+import com.nikonremote.astro.StackMode
 import com.nikonremote.ptp.NikonZDriver
 import com.nikonremote.ptp.PtpConstants
 import kotlinx.coroutines.CancellationException
@@ -39,11 +42,15 @@ data class AstroFrameItem(
     val fwhm: Float,
     val eccentricity: Float,
     val rmsPx: Float,
+    val alignmentScore: Float,
     val registered: Boolean,
     val message: String,
 )
 
 data class AstroUiState(
+    val stackMode: StackMode = StackMode.ASTRO,
+    val alignmentMode: AlignmentMode = AlignmentMode.AUTO,
+    val blendMode: BlendMode = BlendMode.SIGMA_CLIP,
     val demosaicMode: DemosaicMode = DemosaicMode.MALVAR_MHC,
     val hasSession: Boolean = false,
     val liveActive: Boolean = false,
@@ -56,7 +63,7 @@ data class AstroUiState(
     val exporting: Boolean = false,
     val lastExportSummary: String? = null,
     val maxFwhm: Float = StackConfig().maxFwhm,
-    val statusMessage: String = "从间隔摄影边拍边叠，或导入已拍好的 NEF 原图开始叠加。",
+    val statusMessage: String = "选择星空或普通模式：可从间隔摄影边拍边叠，或导入 NEF 原图开始叠加。",
 ) {
     val acceptedCount: Int get() = frames.count { it.accepted }
     val rejectedCount: Int get() = frames.size - acceptedCount
@@ -64,6 +71,11 @@ data class AstroUiState(
         get() {
             val stars = frames.filter { it.accepted }.map { it.starCount }.sorted()
             return if (stars.isEmpty()) null else stars[stars.size / 2]
+        }
+    val medianAlignmentScore: Float?
+        get() {
+            val scores = frames.filter { it.accepted }.map { it.alignmentScore }.sorted()
+            return if (scores.isEmpty()) null else scores[scores.size / 2]
         }
     val busy: Boolean get() = importing || exporting || processingName != null || queuedCount > 0
 }
@@ -107,6 +119,37 @@ class AstroStackController(
         }
     }
 
+    fun setStackMode(mode: StackMode) {
+        if (_uiState.value.frames.isNotEmpty() || _uiState.value.busy) {
+            _uiState.update { it.copy(statusMessage = "已有叠加帧，开始新叠加后才能切换叠加模式") }
+            return
+        }
+        val defaultBlend = if (mode == StackMode.NORMAL) BlendMode.MEAN else BlendMode.SIGMA_CLIP
+        _uiState.update {
+            it.copy(
+                stackMode = mode,
+                alignmentMode = AlignmentMode.AUTO,
+                blendMode = defaultBlend,
+            )
+        }
+    }
+
+    fun setAlignmentMode(mode: AlignmentMode) {
+        if (_uiState.value.frames.isNotEmpty() || _uiState.value.busy) {
+            _uiState.update { it.copy(statusMessage = "已有叠加帧，开始新叠加后才能更换对齐方式") }
+            return
+        }
+        _uiState.update { it.copy(alignmentMode = mode) }
+    }
+
+    fun setBlendMode(mode: BlendMode) {
+        if (_uiState.value.frames.isNotEmpty() || _uiState.value.busy) {
+            _uiState.update { it.copy(statusMessage = "已有叠加帧，开始新叠加后才能更换融合方式") }
+            return
+        }
+        _uiState.update { it.copy(blendMode = mode) }
+    }
+
     fun setDemosaicMode(mode: DemosaicMode) {
         if (_uiState.value.frames.isNotEmpty() || _uiState.value.busy) {
             _uiState.update { it.copy(statusMessage = "已有叠加帧，开始新叠加后才能更换解马赛克方式") }
@@ -143,6 +186,9 @@ class AstroStackController(
         sessionDir = null
         _uiState.update {
             AstroUiState(
+                stackMode = it.stackMode,
+                alignmentMode = it.alignmentMode,
+                blendMode = it.blendMode,
                 demosaicMode = it.demosaicMode,
                 statusMessage = "已开始新的叠加",
             )
@@ -290,22 +336,32 @@ class AstroStackController(
             _uiState.update { it.copy(statusMessage = "还没有被采用的帧，无法导出") }
             return
         }
-        _uiState.update { it.copy(exporting = true, statusMessage = "正在做全分辨率 σ-clipping 叠加并导出…") }
+        val exportHint = when (state.blendMode) {
+            BlendMode.MEAN -> "正在导出均值降噪结果…"
+            BlendMode.MAXIMUM -> "正在导出最大值合成结果…"
+            BlendMode.SIGMA_CLIP -> "正在做全分辨率 σ-clipping 叠加并导出…"
+        }
+        _uiState.update { it.copy(exporting = true, statusMessage = exportHint) }
         hostScope.launch(Dispatchers.Default) {
             try {
                 val dir = ensureSessionDir()
                 val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-                val fits = File(dir, "AstroStack_$stamp.fits")
-                val tiff = File(dir, "AstroStack_$stamp.tif")
+                val isNormal = state.stackMode == StackMode.NORMAL
+                val fits = if (isNormal) null else File(dir, "AstroStack_$stamp.fits")
+                val tiff = File(dir, if (isNormal) "NormalStack_$stamp.tif" else "AstroStack_$stamp.tif")
                 val summary = sessionLock.withLock {
                     val s = session ?: return@withLock null
-                    s.finalizeAndExport(fits.absolutePath, tiff.absolutePath, stretchTiff = true)
+                    s.finalizeAndExport(
+                        outFitsPath = fits?.absolutePath ?: "",
+                        outTiffPath = tiff.absolutePath,
+                        stretchTiff = true,
+                    )
                 }
                 if (summary == null || !summary.success) {
                     _uiState.update { it.copy(statusMessage = "导出失败：${summary?.message ?: "没有叠加会话"}") }
                     return@launch
                 }
-                val publishedFits = publishToDownloads(fits, "application/fits")
+                val publishedFits = fits?.let { publishToDownloads(it, "application/fits") }
                 val publishedTiff = publishToDownloads(tiff, "image/tiff")
                 val where = listOfNotNull(publishedFits, publishedTiff).joinToString("、").ifBlank { dir.absolutePath }
                 _uiState.update {
@@ -328,10 +384,18 @@ class AstroStackController(
     private suspend fun processFrame(file: File) {
         _uiState.update { it.copy(processingName = file.name, queuedCount = queued.get()) }
         val myGeneration = generation
+        val snap = _uiState.value
         val result: FrameResult? = try {
             sessionLock.withLock {
                 if (myGeneration != generation) return@withLock null
-                val s = session ?: AstroStackerSession(StackConfig(demosaicMode = _uiState.value.demosaicMode)).also {
+                val s = session ?: AstroStackerSession(
+                    StackConfig(
+                        demosaicMode = snap.demosaicMode,
+                        stackMode = snap.stackMode,
+                        alignmentMode = snap.alignmentMode,
+                        blendMode = snap.blendMode,
+                    ),
+                ).also {
                     session = it
                 }
                 s.addLightFile(file.absolutePath)
@@ -356,17 +420,27 @@ class AstroStackController(
             fwhm = result.medianFwhm,
             eccentricity = result.medianEccentricity,
             rmsPx = result.rmsErrorPx,
+            alignmentScore = result.alignmentScore,
             registered = result.registrationSuccess,
             message = result.message,
         )
         _uiState.update { s ->
+            val okStatus = if (s.stackMode == StackMode.NORMAL) {
+                if (s.alignmentMode == AlignmentMode.NONE) {
+                    "${file.name} 已叠加（免对齐）"
+                } else {
+                    "${file.name} 已叠加 · 相关度 ${String.format(Locale.US, "%.3f", result.alignmentScore)}"
+                }
+            } else {
+                "${file.name} 已叠加 · ${result.starCount} 颗星"
+            }
             s.copy(
                 hasSession = true,
                 frames = s.frames + item,
                 processingName = null,
                 queuedCount = queued.get(),
                 statusMessage = if (result.accepted) {
-                    "${file.name} 已叠加 · ${result.starCount} 颗星"
+                    okStatus
                 } else {
                     "${file.name} 已剔除 · ${result.message.ifBlank { "质量不达标" }}"
                 },

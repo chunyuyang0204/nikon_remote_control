@@ -59,6 +59,37 @@ int DeepSkyStackSession::accepted_count() const {
     return cnt;
 }
 
+AlignmentMode DeepSkyStackSession::resolved_alignment_mode() const {
+    if (cfg_.alignment_mode != AlignmentMode::Auto) {
+        return cfg_.alignment_mode;
+    }
+    return (cfg_.stack_mode == StackMode::Normal)
+               ? AlignmentMode::ImagePyramid
+               : AlignmentMode::StarAffine;
+}
+
+void DeepSkyStackSession::apply_camera_wb_if_enabled(const BayerImageU16& raw_bayer,
+                                                       RgbImageF32& rgb) const {
+    if (cfg_.stack_mode != StackMode::Normal && !cfg_.apply_white_balance) {
+        return;
+    }
+    const float* wb = raw_bayer.wb_multipliers;
+    const float wb_g = (wb[3] > 0.0f) ? 0.5f * (wb[1] + wb[3]) : wb[1];
+    if (wb_g <= 0.0f || wb[0] <= 0.0f || wb[2] <= 0.0f) {
+        return;
+    }
+    const float r_gain = wb[0] / wb_g;
+    const float b_gain = wb[2] / wb_g;
+    if (std::abs(r_gain - 1.0f) < 1e-5f && std::abs(b_gain - 1.0f) < 1e-5f) {
+        return;
+    }
+    const size_t n = rgb.pixel_count();
+    for (size_t i = 0; i < n; ++i) {
+        rgb.r[i] *= r_gain;
+        rgb.b[i] *= b_gain;
+    }
+}
+
 bool DeepSkyStackSession::set_frame_accepted(int frame_index, bool accepted) {
     if (frame_index < 0 || static_cast<size_t>(frame_index) >= manifest_.size()) {
         return false;
@@ -103,7 +134,8 @@ FrameResult DeepSkyStackSession::add_light_bayer(const BayerImageU16& raw_bayer,
 
     std::string err;
     BayerImageF32 cal_bayer;
-    if (!calibrate_light_bayer(raw_bayer, cal_, cal_bayer, err, cfg_.max_threads)) {
+    const bool sub_black = (cfg_.stack_mode == StackMode::Normal);
+    if (!calibrate_light_bayer(raw_bayer, cal_, cal_bayer, err, cfg_.max_threads, sub_black)) {
         res.message = err;
         manifest_.push_back(std::move(entry));
         return res;
@@ -111,40 +143,50 @@ FrameResult DeepSkyStackSession::add_light_bayer(const BayerImageU16& raw_bayer,
 
     RgbImageF32 rgb;
     demosaic_bayer(cal_bayer, cfg_.demosaic_mode, rgb, cfg_.max_threads);
+    apply_camera_wb_if_enabled(raw_bayer, rgb);
 
-    const float sat_limit = std::max(1000.0f, static_cast<float>(raw_bayer.max_value) * 0.92f);
+    const AlignmentMode align_mode = resolved_alignment_mode();
     std::vector<Star> stars;
-    detect_stars(rgb, 120, sat_limit, stars, res.quality, cfg_.max_threads);
 
-    // Evaluate quality gate
-    if (res.quality.star_count < cfg_.min_stars) {
-        res.quality.passed = false;
-        res.quality.reject_reason = "Too few stars detected (" + std::to_string(res.quality.star_count) + ")";
-    } else if (res.quality.median_fwhm > cfg_.max_fwhm) {
-        res.quality.passed = false;
-        res.quality.reject_reason = "FWHM too large (" + std::to_string(res.quality.median_fwhm) + ")";
-    } else if (res.quality.median_eccentricity > cfg_.max_eccentricity) {
-        res.quality.passed = false;
-        res.quality.reject_reason = "Stars elongated (ecc=" + std::to_string(res.quality.median_eccentricity) + ")";
+    if (align_mode == AlignmentMode::StarAffine) {
+        const float sat_limit = std::max(1000.0f, static_cast<float>(raw_bayer.max_value) * 0.92f);
+        detect_stars(rgb, 120, sat_limit, stars, res.quality, cfg_.max_threads);
+
+        if (res.quality.star_count < cfg_.min_stars) {
+            res.quality.passed = false;
+            res.quality.reject_reason = "Too few stars detected (" + std::to_string(res.quality.star_count) + ")";
+        } else if (res.quality.median_fwhm > cfg_.max_fwhm) {
+            res.quality.passed = false;
+            res.quality.reject_reason = "FWHM too large (" + std::to_string(res.quality.median_fwhm) + ")";
+        } else if (res.quality.median_eccentricity > cfg_.max_eccentricity) {
+            res.quality.passed = false;
+            res.quality.reject_reason = "Stars elongated (ecc=" + std::to_string(res.quality.median_eccentricity) + ")";
+        } else {
+            res.quality.passed = true;
+        }
+
+        if (!res.quality.passed) {
+            res.accepted = false;
+            res.message = res.quality.reject_reason;
+            entry.quality = res.quality;
+            manifest_.push_back(std::move(entry));
+            return res;
+        }
     } else {
         res.quality.passed = true;
-    }
-
-    if (!res.quality.passed) {
-        res.accepted = false;
-        res.message = res.quality.reject_reason;
-        entry.quality = res.quality;
-        manifest_.push_back(std::move(entry));
-        return res;
     }
 
     if (!has_reference_) {
         has_reference_ = true;
         ref_width_ = rgb.width;
         ref_height_ = rgb.height;
-        ref_stars_ = std::move(stars);
-        for (int c = 0; c < 3; ++c) {
-            ref_bg_[c] = res.quality.bg_median[c];
+        if (align_mode == AlignmentMode::StarAffine) {
+            ref_stars_ = std::move(stars);
+            for (int c = 0; c < 3; ++c) {
+                ref_bg_[c] = res.quality.bg_median[c];
+            }
+        } else if (align_mode == AlignmentMode::ImagePyramid) {
+            ref_pyramid_ = build_image_pyramid(rgb, 1536, cfg_.max_threads);
         }
 
         mean_.allocate(ref_width_, ref_height_, 0.0f);
@@ -154,8 +196,9 @@ FrameResult DeepSkyStackSession::add_light_bayer(const BayerImageU16& raw_bayer,
         count_.assign(mean_.pixel_count(), 0);
 
         res.registration.success = true;
-        res.registration.inlier_count = res.quality.star_count;
+        res.registration.inlier_count = (align_mode == AlignmentMode::StarAffine) ? res.quality.star_count : 1;
         res.registration.rms_error_px = 0.0f;
+        res.registration.alignment_score = 1.0f;
         res.registration.to_ref = Affine2D{};
 
         std::vector<uint8_t> valid_mask(mean_.pixel_count(), 1);
@@ -180,23 +223,55 @@ FrameResult DeepSkyStackSession::add_light_bayer(const BayerImageU16& raw_bayer,
         return res;
     }
 
-    res.registration = register_stars_affine(ref_stars_, stars, cfg_);
-    if (!res.registration.success) {
-        res.accepted = false;
-        res.message = "Star registration failed (inliers=" +
-                      std::to_string(res.registration.inlier_count) +
-                      ", rms=" + std::to_string(res.registration.rms_error_px) + ")";
+    if (align_mode == AlignmentMode::None) {
+        res.registration.success = true;
+        res.registration.inlier_count = 1;
+        res.registration.rms_error_px = 0.0f;
+        res.registration.alignment_score = 1.0f;
+        res.registration.to_ref = Affine2D{};
+
+        std::vector<uint8_t> valid_mask(mean_.pixel_count(), 1);
+        accumulate_pass1(rgb, valid_mask);
+
+        res.accepted = true;
+        res.message = "Frame stacked (no alignment)";
+
+        entry.accepted = true;
+        entry.to_ref = res.registration.to_ref;
         entry.quality = res.quality;
         entry.registration = res.registration;
         manifest_.push_back(std::move(entry));
         return res;
     }
 
-    float bg_delta[3] = {
-        ref_bg_[0] - res.quality.bg_median[0],
-        ref_bg_[1] - res.quality.bg_median[1],
-        ref_bg_[2] - res.quality.bg_median[2],
-    };
+    float bg_delta[3] = {0.0f, 0.0f, 0.0f};
+    if (align_mode == AlignmentMode::StarAffine) {
+        res.registration = register_stars_affine(ref_stars_, stars, cfg_);
+        if (!res.registration.success) {
+            res.accepted = false;
+            res.message = "Star registration failed (inliers=" +
+                          std::to_string(res.registration.inlier_count) +
+                          ", rms=" + std::to_string(res.registration.rms_error_px) + ")";
+            entry.quality = res.quality;
+            entry.registration = res.registration;
+            manifest_.push_back(std::move(entry));
+            return res;
+        }
+        bg_delta[0] = ref_bg_[0] - res.quality.bg_median[0];
+        bg_delta[1] = ref_bg_[1] - res.quality.bg_median[1];
+        bg_delta[2] = ref_bg_[2] - res.quality.bg_median[2];
+    } else {
+        res.registration = register_image_pyramid(ref_pyramid_, rgb, cfg_);
+        if (!res.registration.success) {
+            res.accepted = false;
+            res.message = "Image alignment failed (corr=" +
+                          std::to_string(res.registration.alignment_score) + ")";
+            entry.quality = res.quality;
+            entry.registration = res.registration;
+            manifest_.push_back(std::move(entry));
+            return res;
+        }
+    }
 
     RgbImageF32 warped;
     std::vector<uint8_t> valid_mask;
@@ -210,12 +285,14 @@ FrameResult DeepSkyStackSession::add_light_bayer(const BayerImageU16& raw_bayer,
         return res;
     }
 
-    const size_t n = warped.pixel_count();
-    for (size_t i = 0; i < n; ++i) {
-        if (valid_mask[i]) {
-            warped.r[i] += bg_delta[0];
-            warped.g[i] += bg_delta[1];
-            warped.b[i] += bg_delta[2];
+    if (bg_delta[0] != 0.0f || bg_delta[1] != 0.0f || bg_delta[2] != 0.0f) {
+        const size_t n = warped.pixel_count();
+        for (size_t i = 0; i < n; ++i) {
+            if (valid_mask[i]) {
+                warped.r[i] += bg_delta[0];
+                warped.g[i] += bg_delta[1];
+                warped.b[i] += bg_delta[2];
+            }
         }
     }
 
@@ -277,24 +354,33 @@ bool DeepSkyStackSession::prepare_aligned_frame(const BayerImageU16& raw_bayer,
                                                 std::vector<uint8_t>& valid_mask,
                                                 std::string& err) const {
     BayerImageF32 cal_bayer;
-    if (!calibrate_light_bayer(raw_bayer, cal_, cal_bayer, err, cfg_.max_threads)) {
+    const bool sub_black = (cfg_.stack_mode == StackMode::Normal);
+    if (!calibrate_light_bayer(raw_bayer, cal_, cal_bayer, err, cfg_.max_threads, sub_black)) {
         return false;
     }
     RgbImageF32 rgb;
     demosaic_bayer(cal_bayer, cfg_.demosaic_mode, rgb, cfg_.max_threads);
+    apply_camera_wb_if_enabled(raw_bayer, rgb);
 
-    if (!warp_rgb_affine(rgb, to_ref, ref_width_, ref_height_,
-                         warped_rgb, valid_mask, cfg_.max_threads)) {
-        err = "Affine warp failed in Pass-2";
-        return false;
+    if (resolved_alignment_mode() == AlignmentMode::None) {
+        warped_rgb = std::move(rgb);
+        valid_mask.assign(warped_rgb.pixel_count(), 1);
+    } else {
+        if (!warp_rgb_affine(rgb, to_ref, ref_width_, ref_height_,
+                             warped_rgb, valid_mask, cfg_.max_threads)) {
+            err = "Affine warp failed in Pass-2";
+            return false;
+        }
     }
 
-    const size_t n = warped_rgb.pixel_count();
-    for (size_t i = 0; i < n; ++i) {
-        if (valid_mask[i]) {
-            warped_rgb.r[i] += bg_delta[0];
-            warped_rgb.g[i] += bg_delta[1];
-            warped_rgb.b[i] += bg_delta[2];
+    if (bg_delta[0] != 0.0f || bg_delta[1] != 0.0f || bg_delta[2] != 0.0f) {
+        const size_t n = warped_rgb.pixel_count();
+        for (size_t i = 0; i < n; ++i) {
+            if (valid_mask[i]) {
+                warped_rgb.r[i] += bg_delta[0];
+                warped_rgb.g[i] += bg_delta[1];
+                warped_rgb.b[i] += bg_delta[2];
+            }
         }
     }
     return true;
@@ -307,7 +393,14 @@ bool DeepSkyStackSession::render_live_preview_rgba8(int max_edge,
     if (!has_reference_ || mean_.empty()) {
         return false;
     }
-    compute_mtf_stretch_rgba8(mean_, max_edge, out_w, out_h, rgba_out);
+    const RgbImageF32& src = (cfg_.blend_mode == BlendMode::Maximum && !max1_.empty())
+                                 ? max1_
+                                 : mean_;
+    if (cfg_.stack_mode == StackMode::Normal) {
+        compute_srgb_preview_rgba8(src, max_edge, out_w, out_h, rgba_out);
+    } else {
+        compute_mtf_stretch_rgba8(src, max_edge, out_w, out_h, rgba_out);
+    }
     return out_w > 0 && out_h > 0 && !rgba_out.empty();
 }
 
@@ -317,6 +410,16 @@ bool DeepSkyStackSession::finalize_sigma_clipped(RgbImageF32& out_rgb,
     if (!has_reference_ || accepted_count() == 0) {
         err = "No accepted frames to finalize";
         return false;
+    }
+
+    if (cfg_.blend_mode == BlendMode::Mean) {
+        out_rgb = mean_;
+        return true;
+    }
+    if (cfg_.blend_mode == BlendMode::Maximum) {
+        out_rgb = max1_;
+        mean_ = out_rgb;
+        return true;
     }
 
     const int acc_n = accepted_count();
@@ -461,7 +564,8 @@ StackSummary DeepSkyStackSession::finalize_and_export(const std::string& out_fit
     }
 
     if (!out_tiff_path.empty()) {
-        if (!write_tiff_rgb16(out_tiff_path, final_rgb, stretch_tiff, err)) {
+        const bool is_normal = (cfg_.stack_mode == StackMode::Normal);
+        if (!write_tiff_rgb16(out_tiff_path, final_rgb, stretch_tiff, err, is_normal)) {
             summary.message = err;
             return summary;
         }

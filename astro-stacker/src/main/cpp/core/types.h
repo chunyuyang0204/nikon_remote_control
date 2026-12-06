@@ -21,6 +21,24 @@ enum class DemosaicMode : int {
     SuperpixelBin2 = 1,
 };
 
+enum class StackMode : int {
+    Astro = 0,
+    Normal = 1,
+};
+
+enum class AlignmentMode : int {
+    Auto = 0,
+    None = 1,
+    StarAffine = 2,
+    ImagePyramid = 3,
+};
+
+enum class BlendMode : int {
+    SigmaClip = 0,
+    Mean = 1,
+    Maximum = 2,
+};
+
 // Returns 0=R, 1=G, 2=B for Bayer pixel at (row, col).
 inline constexpr int bayer_color_at(BayerPattern pat, int row, int col) {
     const int p = ((row & 1) << 1) | (col & 1);
@@ -83,6 +101,8 @@ struct BayerImageU16 {
     int height = 0;
     BayerPattern pattern = BayerPattern::RGGB;
     uint16_t max_value = 16383;
+    float black_level[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float wb_multipliers[4] = {1.0f, 1.0f, 1.0f, 1.0f};
     std::vector<uint16_t> data;
 
     void allocate(int w, int h, BayerPattern pat, uint16_t max_val = 16383) {
@@ -189,17 +209,23 @@ struct FrameRegistration {
     bool success = false;
     int inlier_count = 0;
     float rms_error_px = 0.0f;
+    float alignment_score = 0.0f;
     Affine2D to_ref;
 };
 
 struct StackConfig {
     DemosaicMode demosaic_mode = DemosaicMode::MalvarMHC;
+    StackMode stack_mode = StackMode::Astro;
+    AlignmentMode alignment_mode = AlignmentMode::Auto;
+    BlendMode blend_mode = BlendMode::SigmaClip;
     float kappa_sigma = 2.5f;
     int min_stars = 8;
     float max_fwhm = 12.0f;
     float max_eccentricity = 0.75f;
     float max_rms_px = 2.0f;
     int max_threads = 0;
+    bool apply_white_balance = false;
+    float min_image_corr = 0.50f;
 };
 
 struct FrameResult {
