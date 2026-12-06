@@ -360,7 +360,7 @@ private fun PreviewCard(state: AstroUiState) {
                     .padding(horizontal = 8.dp, vertical = 4.dp),
             )
         } else {
-            Text("叠加预览会在第一张被采用后出现", style = MaterialTheme.typography.bodySmall, color = Color(0xFF4A515C))
+            Text("叠加预览会在第一张被采用后出现", style = MaterialTheme.typography.bodySmall, color = Color(0xFF8B97A8))
         }
     }
 }

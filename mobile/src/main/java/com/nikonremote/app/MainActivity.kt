@@ -36,7 +36,7 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.darkColorScheme
+import com.nikonremote.app.ui.NikonRemoteTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -75,7 +75,7 @@ class MainActivity : ComponentActivity() {
         viewModel.handleIncomingUsbIntent(intent)
 
         setContent {
-            MaterialTheme(colorScheme = darkColorScheme()) {
+            NikonRemoteTheme {
                 val state by viewModel.uiState.collectAsState()
                 val focusState by viewModel.focusUiState.collectAsState()
                 val astroState by viewModel.astroUiState.collectAsState()

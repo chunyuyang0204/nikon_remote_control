@@ -233,7 +233,7 @@ fun ProbeScreen(
                                 Icon(
                                     imageVector = Icons.Default.Watch,
                                     contentDescription = null,
-                                    tint = if (watchOnline) Color(0xFF38BDF8) else Color(0xFF64748B),
+                                    tint = if (watchOnline) Color(0xFF38BDF8) else Color(0xFF8B97A8),
                                 )
                                 Spacer(Modifier.width(8.dp))
                                 Column {
@@ -505,7 +505,7 @@ fun ProbeScreen(
                         Text(
                             text = "暂无协议日志。连接相机后将实时记录每个 PTP 指令、响应码和耗时。",
                             style = MaterialTheme.typography.bodySmall,
-                            color = Color(0xFF64748B),
+                            color = Color(0xFF8B97A8),
                         )
                     }
                 }
@@ -563,7 +563,7 @@ private fun ExposureRow(
                     text = label,
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold,
-                    color = if (writable) Color.White else Color(0xFF64748B),
+                    color = if (writable) Color.White else Color(0xFF8B97A8),
                 )
             }
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -589,7 +589,7 @@ private fun ExposureRow(
             Text(
                 text = "枚举档位: ${prop.options.size} 项",
                 style = MaterialTheme.typography.labelSmall,
-                color = Color(0xFF64748B),
+                color = Color(0xFF8B97A8),
             )
         }
     }
